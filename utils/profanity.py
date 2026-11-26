@@ -60,7 +60,7 @@ from glin_profanity import Filter, SeverityLevel
 # ---------------------------------------------------------------------------
 
 DEFAULT_AI_ENDPOINT = "http://127.0.0.1:8090/v1/chat/completions"
-AI_MODEL = "qwen3-4b"
+AI_MODEL = "/opt/astra-ai/models/qwen3-4b/Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
 AI_MAX_TOKENS = 10
 
 # System-Prompt einmalig laden und danach im Modul zwischenspeichern.
