@@ -5,8 +5,18 @@ from datetime import timedelta, datetime
 from typing import Literal, Optional
 import asyncio
 import os
-from utils.profanity import check_profanity_message
 from utils.branding import get_current_colour
+
+import logging
+import aiohttp
+
+from utils.profanity import (
+    check_profanity_message,
+    classify_insult,
+    AstraAIError,
+)
+
+logger = logging.getLogger(__name__)
 
 # =========================================================
 # ================= PROFANITY REVIEW VIEW =================
@@ -1481,266 +1491,326 @@ class Warn(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
 
+    async def cog_load(self):
+        timeout = aiohttp.ClientTimeout(
+            total=30.0,
+            connect=2.0,
+            sock_connect=2.0,
+            sock_read=28.0,
+        )
+        self.ai_session = aiohttp.ClientSession(timeout=timeout)
+
+    async def cog_unload(self):
+        session = getattr(self, "ai_session", None)
+        if session and not session.closed:
+            await session.close()
+
+
     @commands.Cog.listener()
-    async def on_message(self, msg):
-
-        if msg.author.bot:
+    async def on_message(self, msg: discord.Message) -> None:
+        if msg.author.bot or msg.guild is None:
             return
 
-        if not msg.guild:
-            return
+        caps_triggered = False
 
+        # ---------------------------------------------------------
+        # CAPS FILTER
+        # ---------------------------------------------------------
         async with self.bot.pool.acquire() as conn:
             async with conn.cursor() as cursor:
-
-                # =====================================================
-                # ================= CAPS FILTER =======================
-                # =====================================================
-
                 if msg.author.id != msg.guild.owner_id:
-
                     await cursor.execute(
-                        "SELECT percent FROM capslock WHERE guildID = (%s)",
-                        (msg.guild.id,)
+                        "SELECT percent FROM capslock WHERE guildID = %s AND status = 1",
+                        (msg.guild.id,),
                     )
-                    result = await cursor.fetchone()
+                    caps_row = await cursor.fetchone()
 
-                    if result:
-                        percent1 = result[0]
+                    if caps_row and len(msg.content) >= 6:
+                        percent_limit = int(caps_row[0])
+                        uppercase_count = sum(
+                            1 for char in msg.content if char.isupper()
+                        )
+                        uppercase_percent = (
+                            uppercase_count / len(msg.content)
+                        ) * 100
 
-                        upper = 0
-                        for char in msg.content:
-                            if char.isupper():
+                        if round(uppercase_percent) > percent_limit:
+                            caps_triggered = True
+
+                            reason = (
+                                f"{msg.author.name} überschritt das Caps-Limit von "
+                                f"`{percent_limit}%`. Die Nachricht hatte "
+                                f"`{round(uppercase_percent)}%` Großbuchstaben!"
+                            )
+
+                            caps_embed = discord.Embed(
+                                title="Bitte unterlasse übermäßige Caps!",
+                                description=(
+                                    f"Die Nachricht hatte `{round(uppercase_percent)}%` "
+                                    f"Großbuchstaben.\nDu wurdest verwarnt {msg.author.mention}!"
+                                ),
+                                colour=discord.Colour.red(),
+                                timestamp=discord.utils.utcnow(),
+                            )
+                            caps_embed.set_author(
+                                name=msg.author,
+                                icon_url=msg.author.display_avatar.url,
+                            )
+                            caps_embed.add_field(
+                                name=f"User: {msg.author}",
+                                value=f"Nachricht: {msg.content[:1024]}",
+                                inline=False,
+                            )
+                            caps_embed.set_footer(
+                                text=f"User: {msg.author} | ID: {msg.author.id}"
+                            )
+
+                            try:
+                                await msg.channel.send(embed=caps_embed)
+                            except discord.HTTPException:
                                 pass
-                            else:
-                                upper += 1
 
-                        if len(msg.content) >= 6:
+                            if hasattr(self.bot, "automod_deleted_messages"):
+                                self.bot.automod_deleted_messages.add(msg.id)
 
-                            multiplication = 100 / len(msg.content)
-                            procent = (len(msg.content) - upper) * multiplication
+                            try:
+                                await msg.delete()
+                            except discord.HTTPException:
+                                pass
 
-                            if int(percent1) < round(procent):
+                            await cursor.execute(
+                                "SELECT COALESCE(MAX(warnID), 0) "
+                                "FROM warns WHERE userID = %s AND guildID = %s",
+                                (msg.author.id, msg.guild.id),
+                            )
+                            warn_row = await cursor.fetchone()
+                            warn_id = (warn_row[0] if warn_row else 0) + 1
 
-                                embed = discord.Embed(
-                                    title="Bitte unterlasse übermäßige Caps!",
-                                    description=f"Die Nachricht hatte `{round(procent)}%` Caps!\nDu wurdest verwarnt {msg.author.mention}!",
-                                    colour=discord.Colour.red(),
-                                    timestamp=discord.utils.utcnow()
+                            await cursor.execute(
+                                "INSERT INTO warns (guildID, userID, reason, warnID) "
+                                "VALUES (%s, %s, %s, %s)",
+                                (msg.guild.id, msg.author.id, reason, warn_id),
+                            )
+
+                            await cursor.execute(
+                                "SELECT channelID FROM modlog WHERE serverID = %s",
+                                (msg.guild.id,),
+                            )
+                            modlog_row = await cursor.fetchone()
+
+                            if modlog_row:
+                                modlog_channel = msg.guild.get_channel(
+                                    int(modlog_row[0])
                                 )
-                                embed.set_author(name=msg.author, icon_url=msg.author.avatar)
-                                embed.add_field(
-                                    name=f"User: {msg.author}",
-                                    value=f"Nachricht: {msg.content}"
-                                )
-                                embed.set_footer(
-                                    text=f"User: {msg.author} | ID: {msg.author.id}"
-                                )
-
-                                try:
-                                    await msg.channel.send(embed=embed)
-                                except (discord.Forbidden, discord.NotFound, discord.HTTPException):
-                                    pass
-                                
-                                # In Cache eintragen, damit Modlog es ignoriert
-                                if hasattr(self.bot, 'automod_deleted_messages'):
-                                    self.bot.automod_deleted_messages.add(msg.id)
-                                
-                                try:
-                                    await msg.delete()
-                                except (discord.Forbidden, discord.NotFound, discord.HTTPException):
-                                    pass
-
-                                await cursor.execute(
-                                    "SELECT COALESCE(MAX(warnID), 0) FROM warns WHERE userID = %s AND guildID = %s",
-                                    (msg.author.id, msg.guild.id)
-                                )
-                                max_row = await cursor.fetchone()
-                                warnid = (max_row[0] if max_row else 0) + 1
-
-                                reason = (
-                                    f"{msg.author.name} überschritt das Caps Limit von "
-                                    f"`{int(percent1)}%`. Die Nachricht hatte `{round(procent)}%` Caps!"
-                                )
-
-                                await cursor.execute(
-                                    "INSERT INTO warns (guildID, userID, reason, warnID) VALUES (%s, %s, %s, %s)",
-                                    (msg.guild.id, msg.author.id, reason, warnid)
-                                )
-
-                                await cursor.execute(
-                                    "SELECT channelID FROM modlog WHERE serverID = (%s)",
-                                    (msg.guild.id,)
-                                )
-                                result3 = await cursor.fetchone()
-
-                                if result3 is not None:
-                                    channel = msg.guild.get_channel(int(result3[0]))
-
-                                    embed = discord.Embed(
+                                if modlog_channel:
+                                    log_embed = discord.Embed(
                                         colour=discord.Colour.orange(),
-                                        description=f"Der User {msg.author} (`{msg.author.id}`) wurde verwarnt."
+                                        description=(
+                                            f"Der User {msg.author} (`{msg.author.id}`) "
+                                            "wurde verwarnt."
+                                        ),
                                     )
-                                    embed.add_field(
+                                    log_embed.add_field(
                                         name="👤 User:",
-                                        value=f"{msg.author.mention}",
-                                        inline=False
+                                        value=msg.author.mention,
+                                        inline=False,
                                     )
-                                    embed.add_field(
+                                    log_embed.add_field(
                                         name="👮 Moderator:",
                                         value=f"{self.bot.user} (`{self.bot.user.id}`)",
-                                        inline=False
+                                        inline=False,
                                     )
-                                    embed.add_field(
+                                    log_embed.add_field(
                                         name="📄 Grund:",
-                                        value=f"{reason}",
-                                        inline=False
+                                        value=reason,
+                                        inline=False,
                                     )
-                                    embed.set_author(
+                                    log_embed.set_author(
                                         name=msg.author,
-                                        icon_url=msg.author.avatar
+                                        icon_url=msg.author.display_avatar.url,
                                     )
+                                    try:
+                                        await modlog_channel.send(embed=log_embed)
+                                    except discord.HTTPException:
+                                        pass
 
-                                    await channel.send(embed=embed)
-
-                # =====================================================
-                # ================= BLACKLIST =========================
-                # =====================================================
-
+                # ---------------------------------------------------------
+                # BLACKLIST STATUS UND MODLOG FÜR KI LADEN
+                # ---------------------------------------------------------
                 await cursor.execute(
-                    "SELECT status FROM blacklist_settings WHERE serverID = (%s)",
-                    (msg.guild.id,)
+                    "SELECT status FROM blacklist_settings WHERE serverID = %s",
+                    (msg.guild.id,),
                 )
-                status_row = await cursor.fetchone()
+                blacklist_row = await cursor.fetchone()
 
-                if not status_row or status_row[0] != 1:
+                if not blacklist_row or blacklist_row[0] != 1:
                     return
 
-                result = check_profanity_message(msg.content)
-                if result.get("outcome") == "IGNORE" or not result["contains_profanity"]:
-                    return
-
-                matched_words = result["matched_words"]
-                reason = result["reason"]
-                is_clear = result["is_clear"]
-                res = result["raw_result"]
-
-                # Modlog finden
                 await cursor.execute(
-                    "SELECT channelID FROM modlog WHERE serverID = (%s)",
-                    (msg.guild.id,)
+                    "SELECT channelID FROM modlog WHERE serverID = %s",
+                    (msg.guild.id,),
                 )
-                result_modlog = await cursor.fetchone()
-                log_channel = msg.guild.get_channel(int(result_modlog[0])) if result_modlog else None
+                modlog_row = await cursor.fetchone()
 
-                if is_clear:
-                    # EINDEUTIG -> Nachricht sofort löschen, Warnung an User und automatisch handeln
-                    try:
-                        # In Cache eintragen, damit Modlog es ignoriert
-                        if hasattr(self.bot, 'automod_deleted_messages'):
-                            self.bot.automod_deleted_messages.add(msg.id)
-                        await msg.delete()
-                    except (discord.Forbidden, discord.NotFound):
-                        pass
+        # Caps-Nachrichten wurden bereits behandelt und gelöscht.
+        # Sie dürfen nicht zusätzlich durch die KI moderiert werden.
+        if caps_triggered:
+            return
 
-                    warning_embed = discord.Embed(
-                        title="Bitte unterlasse die Schimpfwörter!",
-                        description=f"{msg.author.mention} nutze ein Wort welches hier nicht erlaubt ist!",
-                        colour=discord.Color.red(),
-                        timestamp=discord.utils.utcnow()
-                    )
-                    warning_embed.set_author(name=msg.author, icon_url=msg.author.avatar)
-                    warn_msg = await msg.channel.send(embed=warning_embed)
+        # ---------------------------------------------------------
+        # AI-BASED INSULT CLASSIFICATION
+        # ---------------------------------------------------------
+        candidate = check_profanity_message(msg.content)
 
-                    # Wir rufen intern die Logik von /warn auf (via Cog-Methode)
-                    await self.execute_automod_action(msg.guild, msg.author, reason, log_channel)
+        if not candidate.get("contains_profanity"):
+            return
 
-                    await asyncio.sleep(7)
-                    try:
-                        await warn_msg.delete()
-                    except discord.NotFound:
-                        pass
-                else:
-                    # UNSICHER -> Modlog zur Prüfung (Nachricht wird erst gelöscht, wenn Admin bestätigt)
-                    if log_channel:
-                        review_embed = discord.Embed(
-                            title="⚠️ Mögliche Beleidigung erkannt",
-                            colour=discord.Color.orange(),
-                            timestamp=discord.utils.utcnow()
-                        )
-                        review_embed.add_field(name="👤 User", value=f"{msg.author.mention} (`{msg.author.id}`)", inline=True)
-                        review_embed.add_field(name="📄 Nachricht", value=msg.content[:1024], inline=False)
-                        review_embed.add_field(name="🔎 Begriffe", value=matched_words, inline=True)
-                        review_embed.add_field(name="📊 Grund für Unsicherheit", value="Treffer ohne direkten Bezug (Slang/Ausruf/Selbstbezug?)", inline=True)
-                        
-                        view = ProfanityReviewView(self.bot, msg.author, reason, msg.content, res, message=msg)
-                        await log_channel.send(embed=review_embed, view=view)
+        # ---------------------------------------------------------
+        # CONTEXT FÜR DIE KI LADEN
+        # ---------------------------------------------------------
+        try:
+            context_messages = []
 
-    async def execute_automod_action(self, guild, member, reason, log_channel):
-        """Führt eine automatische Warnung und ggf. Eskalation aus."""
-        async with self.bot.pool.acquire() as conn:
-            async with conn.cursor() as cursor:
-                # 1. Warn eintragen
-                await cursor.execute(
-                    "SELECT COALESCE(MAX(warnID), 0) FROM warns WHERE userID=%s AND guildID=%s",
-                    (member.id, guild.id)
-                )
-                count_row = await cursor.fetchone()
-                max_warns = count_row[0] if count_row else 0
-                warnid = max_warns + 1
+            async for previous_message in msg.channel.history(
+                limit=8,
+                before=msg,
+                oldest_first=False,
+            ):
+                if previous_message.author.bot or not previous_message.content:
+                    continue
 
-                await cursor.execute(
-                    "INSERT INTO warns (guildID, userID, reason, warnID) VALUES (%s,%s,%s,%s)",
-                    (guild.id, member.id, reason, warnid)
+                context_messages.append(
+                    {
+                        "author": str(previous_message.author),
+                        "content": previous_message.content[:500],
+                    }
                 )
 
-                # 2. Modlog
-                if log_channel:
-                    log_embed = discord.Embed(
-                        colour=discord.Colour.orange(),
-                        description=f"Der User {member} (`{member.id}`) wurde automatisch verwarnt."
-                    )
-                    log_embed.add_field(name="👤 User:", value=f"{member.mention}", inline=False)
-                    log_embed.add_field(name="🔔 Auslöser:", value="Automatischer Beleidigungsfilter (Eindeutig)", inline=False)
-                    log_embed.add_field(name="📄 Grund:", value=reason, inline=False)
-                    log_embed.set_author(name=member, icon_url=member.avatar)
-                    await log_channel.send(embed=log_embed)
+                if len(context_messages) >= 3:
+                    break
 
-                # 3. Eskalations-Check
-                await cursor.execute(
-                    "SELECT action, warns, timeout_seconds FROM automod WHERE guildID=%s",
-                    (guild.id,)
-                )
-                rules = await cursor.fetchall()
-                if rules:
-                    rules = sorted(rules, key=lambda x: int(x[1]), reverse=True)
-                    for action, warn_limit, timeout_seconds in rules:
-                        if warnid >= int(warn_limit):
-                            # Aktion ausführen
-                            try:
-                                if action == "Kick":
-                                    await member.kick(reason=f"Automod: {reason}")
-                                elif action == "Ban":
-                                    await member.ban(reason=f"Automod: {reason}")
-                                elif action == "Timeout":
-                                    duration = timeout_seconds if timeout_seconds else 30
-                                    await member.timeout(timedelta(seconds=int(duration)), reason=f"Automod: {reason}")
-                                
-                                # Eskalations-Log
-                                if log_channel:
-                                    auto_embed = discord.Embed(
-                                        title="🤖 Automod ausgelöst",
-                                        colour=discord.Color.dark_orange(),
-                                        timestamp=discord.utils.utcnow()
-                                    )
-                                    auto_embed.add_field(name="👤 Member", value=member.mention, inline=False)
-                                    auto_embed.add_field(name="📊 Verwarnungen", value=f"{warnid} / {warn_limit}", inline=True)
-                                    auto_embed.add_field(name="⚙️ Aktion", value=action, inline=True)
-                                    auto_embed.add_field(name="🔔 Auslöser", value="Automod Eskalation", inline=False)
-                                    await log_channel.send(embed=auto_embed)
-                            except discord.Forbidden:
-                                pass
-                            break
+        except discord.HTTPException:
+            logger.warning(
+                "Nachrichtenkontext konnte nicht geladen werden "
+                "(Guild %s, Message %s). KI wird ohne Kontext aufgerufen.",
+                msg.guild.id,
+                msg.id,
+            )
+            context_messages = []
+
+        # ---------------------------------------------------------
+        # QWEN KI-KLASSIFIZIERUNG
+        # ---------------------------------------------------------
+        try:
+            is_insult = await classify_insult(
+                content=msg.content,
+                session=self.ai_session,
+                context=context_messages,
+            )
+
+        except (AstraAIError, aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            logger.warning(
+                "AI-Beleidigungsklassifizierung fehlgeschlagen "
+                "(Guild %s, Message %s): %s",
+                msg.guild.id,
+                msg.id,
+                exc,
+            )
+            return
+
+        except Exception:
+            logger.exception(
+                "Unerwarteter Fehler bei der KI-Klassifizierung "
+                "(Guild %s, Message %s)",
+                msg.guild.id,
+                msg.id,
+            )
+            return
+
+        # ---------------------------------------------------------
+        # SAFE: KEINE MODERATION
+        # ---------------------------------------------------------
+        if is_insult is not True:
+            return
+
+        # ---------------------------------------------------------
+        # VIOLATION: NACHRICHT ENTFERNEN
+        # ---------------------------------------------------------
+        reason = (
+            "Beleidigung durch den KI-gestützten Beleidigungsfilter erkannt. "
+            f"Erkannte Kandidaten: "
+            f"{candidate.get('matched_words') or 'nicht angegeben'}"
+        )
+
+        log_channel = None
+
+        if modlog_row:
+            log_channel = msg.guild.get_channel(int(modlog_row[0]))
+
+        if hasattr(self.bot, "automod_deleted_messages"):
+            self.bot.automod_deleted_messages.add(msg.id)
+
+        try:
+            await msg.delete()
+        except discord.HTTPException:
+            logger.warning(
+                "KI-Verstoß konnte nicht gelöscht werden "
+                "(Guild %s, Message %s)",
+                msg.guild.id,
+                msg.id,
+            )
+
+        # ---------------------------------------------------------
+        # WARNUNG AN DEN USER
+        # ---------------------------------------------------------
+        warning_embed = discord.Embed(
+            title="Bitte unterlasse Beleidigungen!",
+            description=(
+                f"{msg.author.mention}, deine Nachricht wurde als Beleidigung "
+                "eingestuft und deshalb entfernt."
+            ),
+            colour=discord.Colour.red(),
+            timestamp=discord.utils.utcnow(),
+        )
+        warning_embed.set_author(
+            name=msg.author,
+            icon_url=msg.author.display_avatar.url,
+        )
+
+        try:
+            warning_message = await msg.channel.send(embed=warning_embed)
+        except discord.HTTPException:
+            warning_message = None
+
+        # ---------------------------------------------------------
+        # KI-VERSTOSS AN WARN-/ESKALATIONSSYSTEM ÜBERGEBEN
+        # ---------------------------------------------------------
+        try:
+            await self.execute_automod_action(
+                msg.guild,
+                msg.author,
+                reason,
+                log_channel,
+            )
+        except Exception:
+            logger.exception(
+                "KI-Verstoß konnte nicht an das Automod-System "
+                "übergeben werden (Guild %s, User %s)",
+                msg.guild.id,
+                msg.author.id,
+            )
+
+        # ---------------------------------------------------------
+        # WARNUNG NACH 7 SEKUNDEN ENTFERNEN
+        # ---------------------------------------------------------
+        if warning_message:
+            await asyncio.sleep(7)
+
+            try:
+                await warning_message.delete()
+            except discord.HTTPException:
+                pass
+
 
     @app_commands.command(name="warn", description="Warne einen User.")
     @app_commands.guild_only()
@@ -1874,11 +1944,11 @@ class Warn(commands.Cog):
     @app_commands.checks.cooldown(1, 5, key=lambda i: (i.guild_id, i.user.id))
     @app_commands.checks.has_permissions(moderate_members=True)
     async def unwarn(
-        self,
-        interaction: discord.Interaction,
-        member: discord.Member,
-        warnid: Optional[int] = None,
-        alle: Optional[bool] = False
+            self,
+            interaction: discord.Interaction,
+            member: discord.Member,
+            warnid: Optional[int] = None,
+            alle: Optional[bool] = False
     ):
         """Entferne Verwarnungen von einem User."""
         if not alle and warnid is None:

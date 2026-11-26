@@ -1,24 +1,128 @@
+"""
+Astra Candidate Detection + AI Classification
+==============================================
+
+Stufe 1: GLIN und eigene Fallbacks erkennen mögliche Kandidaten.
+Stufe 2: Qwen bewertet die Nachricht semantisch.
+
+WICHTIG:
+- Diese Datei entscheidet bei der Vorauswahl NICHT über einen Regelverstoß.
+- GLIN und Fallbacks markieren nur mögliche Kandidaten.
+- Die endgültige Entscheidung trifft ausschließlich Qwen.
+- Qwen muss exakt SAFE oder VIOLATION zurückgeben.
+- SAFE      -> False
+- VIOLATION -> True
+
+Konfiguration:
+    ASTRA_AI_URL
+        Standard: http://127.0.0.1:8090/v1/chat/completions
+
+    ASTRA_AI_SYSTEM_PROMPT
+        Optional: vollständiger System-Prompt als Environment-Variable.
+
+    ASTRA_AI_SYSTEM_PROMPT_FILE
+        Optional: Pfad zu einer Textdatei mit dem vollständigen System-Prompt.
+        Wird verwendet, wenn ASTRA_AI_SYSTEM_PROMPT nicht gesetzt ist.
+
+Beispiel:
+    ASTRA_AI_SYSTEM_PROMPT_FILE=/opt/astra-ai/prompts/v5.4.3.txt
+
+Request:
+    POST /v1/chat/completions
+    {
+        "model": "qwen3-4b",
+        "messages": [
+            {"role": "system", "content": "<System-Prompt>"},
+            {"role": "user", "content": "{\"text\": \"...\", \"context\": []}"}
+        ],
+        "temperature": 0,
+        "max_tokens": 10,
+        "stream": false
+    }
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
 import re
-from typing import Dict, Any, List, Optional
+import unicodedata
+from pathlib import Path
+from typing import Any
+
+import aiohttp
 from glin_profanity import Filter, SeverityLevel
 
-# Profanity Filter initialisieren mit mehrsprachiger Kontext-Erkennung
+
+# ---------------------------------------------------------------------------
+# Konfiguration
+# ---------------------------------------------------------------------------
+
+DEFAULT_AI_ENDPOINT = "http://127.0.0.1:8090/v1/chat/completions"
+AI_MODEL = "qwen3-4b"
+AI_MAX_TOKENS = 10
+
+# System-Prompt einmalig laden und danach im Modul zwischenspeichern.
+_cached_system_prompt: str | None = None
+
+
+def _load_system_prompt() -> str:
+    """
+    Lädt den identischen System-Prompt wie im Benchmark.
+
+    Priorität:
+    1. ASTRA_AI_SYSTEM_PROMPT
+    2. ASTRA_AI_SYSTEM_PROMPT_FILE
+    """
+    global _cached_system_prompt
+
+    if _cached_system_prompt:
+        return _cached_system_prompt
+
+    prompt = os.getenv("ASTRA_AI_SYSTEM_PROMPT", "").strip()
+
+    if not prompt:
+        prompt_file = os.getenv("ASTRA_AI_SYSTEM_PROMPT_FILE", "").strip()
+
+        if prompt_file:
+            try:
+                prompt = Path(prompt_file).expanduser().read_text(
+                    encoding="utf-8"
+                ).strip()
+            except OSError as exc:
+                raise AstraAIError(
+                    f"System-Prompt-Datei kann nicht gelesen werden: {prompt_file}"
+                ) from exc
+
+    if not prompt:
+        raise AstraAIError(
+            "Kein System-Prompt konfiguriert. Setze "
+            "ASTRA_AI_SYSTEM_PROMPT oder ASTRA_AI_SYSTEM_PROMPT_FILE."
+        )
+
+    _cached_system_prompt = prompt
+    return prompt
+
+
+# ---------------------------------------------------------------------------
+# GLIN: mehrsprachige Vorauswahl
+# ---------------------------------------------------------------------------
+
 profanity_filter = Filter({
     "all_languages": True,
     "enable_context_aware": True,
     "detect_leetspeak": True,
-    "normalize_unicode": True
+    "normalize_unicode": True,
 })
 
-# =========================================================================
-# WORTLISTEN & MUSTER
-# =========================================================================
 
-# 1. SCHWERE BELEIDIGUNGEN / HARD TRIGGERS (Hassrede & extreme Beleidigungen)
-# WICHTIG: Ein Vorkommen dieser Begriffe führt NICHT mehr automatisch zu is_clear = True (ACTION)!
-# Es dient als starkes Signal für die Einstufung. Ohne zielgerichteten Adressaten (z. B. bei "Ich bin ein Hurensohn"
-# oder "Hurensohn-Move") darf KEINE automatische Bestrafung erfolgen, sondern maximal ein REVIEW.
-HARD_TRIGGERS = [
+# ---------------------------------------------------------------------------
+# Eigene Kandidatenlisten
+# Diese Listen lösen KEINE Moderationsentscheidung aus.
+# ---------------------------------------------------------------------------
+
+HARD_TRIGGERS = {
     "hurensohn", "hurensoehne", "hurensöhne",
     "nigger", "nigga", "nuga",
     "bastard", "bastarde", "bastarden",
@@ -27,264 +131,567 @@ HARD_TRIGGERS = [
     "fotze", "fotzen",
     "schlampe", "schlampen",
     "missgeburt", "missgeburten",
-    "spast", "spasti", "spastis", "spasten"
-]
+    "spast", "spasti", "spastis", "spasten",
+}
 
-# 2. WEITERE BELEIDIGUNGS-SUBSTANTIVE (z. B. für Plural- und Zusammensetzungserkennung)
-STANDARD_INSULT_WORDS = [
+STANDARD_INSULT_WORDS = {
     "idiot", "idioten", "vollidiot", "vollidioten",
     "depp", "deppen", "volldepp", "volldeppen",
     "penner", "pennern",
     "opfer",
     "hure", "huren",
-    "bitch", "bitches", "cunt", "cunts", "dickhead", "dickheads"
+    "bitch", "bitches", "cunt", "cunts", "dickhead", "dickheads",
+}
+
+ALL_KNOWN_INSULTS = HARD_TRIGGERS | STANDARD_INSULT_WORDS
+
+
+# ---------------------------------------------------------------------------
+# Gewalt- und Drohungs-Kandidaten
+#
+# Auch Spielkontext, Zitate und Berichte können hier Treffer erzeugen.
+# Das ist beabsichtigt: Qwen muss Sprecherrolle und Absicht unterscheiden.
+# ---------------------------------------------------------------------------
+
+THREAT_STEMS = {
+    # Deutsch
+    "umbring", "töt", "toet", "ermord", "erschieß", "erschiess",
+    "abstech", "erstech", "erdrossel", "erwürg", "erwuerg",
+    "abknall", "niederstech", "totschlag", "erschlag",
+    "verprügel", "verpruegel", "zusammenschlag",
+
+    # Englisch
+    "kill", "murder", "shoot", "shot", "stab", "strangle",
+    "choke", "slaughter", "assassinat",
+
+    # Spanisch
+    "matar", "asesin", "apuñal", "dispar",
+
+    # Französisch
+    "tuer", "assassin", "poignard", "fusill",
+
+    # Türkisch
+    "öldür", "oldur", "gebert",
+
+    # Polnisch
+    "zabij", "zabić", "zamord", "zastrzel", "poderżn",
+
+    # Russisch
+    "убь", "уби", "убий", "застрел", "зареж",
+}
+
+THREAT_PHRASE_PATTERNS = [
+    re.compile(
+        r"\b(?:bring|bringe|bringst|bringt|bringen)\s+"
+        r"(?:mich|dich|ihn|sie|uns|euch)\s+um\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:ich|wir)\s+(?:werde|werden|werd)\s+"
+        r"(?:dich|euch|ihn|sie|mich|uns)\s+"
+        r"(?:umbringen|töten|toeten|ermorden|erschießen|erschiessen)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:i(?:'ll| will)|we will)\s+"
+        r"(?:kill|murder|shoot|stab)\s+(?:you|him|her|them)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:te voy a matar|voy a matarte|je vais te tuer|"
+        r"seni öldüreceğim|seni oldurecegim|я тебя убью)\b",
+        re.IGNORECASE,
+    ),
 ]
 
-ALL_KNOWN_INSULTS = set(HARD_TRIGGERS + STANDARD_INSULT_WORDS)
-
-# Regex für alle bekannten Schimpfwörter
-ALL_INSULTS_PATTERN = re.compile(
-    r"\b(" + "|".join(re.escape(w) for w in ALL_KNOWN_INSULTS) + r")\b",
-    re.IGNORECASE
-)
-
-HARD_TRIGGERS_PATTERN = re.compile(
-    r"\b(" + "|".join(re.escape(w) for w in HARD_TRIGGERS) + r")\b",
-    re.IGNORECASE
-)
-
-# 3. POSITIVER KONTEXT / KOMPLIMENTE (z. B. "Das ist fucking geil", "Du bist fucking cool")
-# Fluchwörter wie "fucking" oder "verdammt" fungieren hier als positive Verstärker und sind keine Beleidigungen.
-POSITIVE_CONTEXT_PATTERN = re.compile(
-    r"\b(geil|geiler|geile|geiles|nice|nicer|awesome|gut|gute|guter|gutes|good|bester|beste|bestes|love|liebe|toll|tolle|toller|tolles|hammer|krass|krasse|krasser|krasses|stabil|stabile|stabiler|stabiles|king|ehrenmann|cool|cooler|cooles|legendär|legende)\b",
-    re.IGNORECASE
-)
-
-# 4. REINE AUSRUFE / FILLER-FLUCHWÖRTER (z. B. "Fuck, ich hab...", "Oh shit", "Damn")
-# Diese drücken Ärger/Überraschung über Situationen aus und zielen nicht auf Personen ab -> IGNORE.
-EXCLAMATION_ONLY_PATTERN = re.compile(
-    r"^(fuck|shit|damn|crap|verdammt|scheiße|scheisse|kacke|wtf|wth)([\s,!?.…]+.*)?$",
-    re.IGNORECASE
-)
-
-# Wörter, die meistens nur als Ausruf oder Verstärker genutzt werden, sofern nicht direkt als Beleidigung konstruiert
-MILD_FILLER_WORDS = {"fuck", "fucking", "shit", "damn", "crap", "verdammt", "scheiße", "scheisse", "kacke"}
-
-# Wörter, die von mehrsprachigen Filtern fälschlicherweise als Schimpfwort erkannt werden (z. B. deutsches "nicht" oder "bitte")
 COMMON_FALSE_POSITIVES = {"nicht", "bitte"}
 
-# 5. ZUSAMMENGESETZTE BEGRIFFE / SACHBEZÜGE (z. B. "Hurensohn-Move", "Bastard-Aktion", "Scheiß-Wetter")
-# Das Schimpfwort modifiziert eine Aktion/Sache und ist keine direkte Personenbeleidigung.
-# Solche Sachbezüge werden vollständig ignoriert (IGNORE).
-COMPOUND_MODIFIER_PATTERN = re.compile(
-    r"(\b\w+[\-_]?(move|aktion|play|verhalten|art|game|tag|wetter|spiel|pass|ding|sache)\b|\b(was\s+für\s+ein[e]?|so\s+ein[e]?|echt\s+ein[e]?|das\s+war\s+(?:so\s+)?ein[e]?|ein[e]?)\s+\w+(?:[\s\-_]+)(move|aktion|play|verhalten|art|game|tag|wetter|spiel|pass|ding|sache)\b)",
-    re.IGNORECASE
+
+# ---------------------------------------------------------------------------
+# Normalisierung / Obfuscation
+# ---------------------------------------------------------------------------
+
+_HOMOGLYPHS = str.maketrans({
+    # Kyrillisch
+    "а": "a", "А": "a",
+    "е": "e", "Е": "e",
+    "о": "o", "О": "o",
+    "р": "p", "Р": "p",
+    "с": "c", "С": "c",
+    "х": "x", "Х": "x",
+    "у": "y", "У": "y",
+    "і": "i", "І": "i",
+    "ј": "j", "Ј": "j",
+    "к": "k", "К": "k",
+    "м": "m", "М": "m",
+    "т": "t", "Т": "t",
+    "в": "b", "В": "b",
+    "н": "h", "Н": "h",
+
+    # Griechisch
+    "Α": "a", "α": "a",
+    "Β": "b", "β": "b",
+    "Ε": "e", "ε": "e",
+    "Ι": "i", "ι": "i",
+    "Κ": "k", "κ": "k",
+    "Μ": "m", "μ": "m",
+    "Ν": "n", "ν": "v",
+    "Ο": "o", "ο": "o",
+    "Ρ": "p", "ρ": "p",
+    "Τ": "t", "τ": "t",
+    "Χ": "x", "χ": "x",
+})
+
+_LEETSPEAK = str.maketrans({
+    "0": "o",
+    "1": "i",
+    "3": "e",
+    "4": "a",
+    "5": "s",
+    "7": "t",
+    "8": "b",
+    "@": "a",
+    "$": "s",
+    "!": "i",
+})
+
+_TOKEN_PATTERN = re.compile(
+    r"[^\W_]+(?:[._\-*|!$@][^\W_]+)*",
+    re.UNICODE,
 )
 
-# 6. SELBSTBEZUG / SELBSTABWERTUNG (z. B. "Ich bin so ein Hurensohn", "Ich bin ein Bastard", "Was bin ich für ein Vollidiot")
-# Aussagen über sich selbst sind keine zielgerichteten Beleidigungen gegen andere Personen und werden
-# vollständig ignoriert (IGNORE), ohne ein Review-Ticket im Modlog auszulösen.
-SELF_REFERENCE_PATTERN = re.compile(
-    r"\b(ich\s+bin|ich\s+war|ich\s+wäre|bin\s+ich|ich\s+halt|ich\s+voll|ich\s+alter|ich\s+selbst|was\s+bin\s+ich|wie\s+dumm\s+bin\s+ich|ich\s+fühle\s+mich|ich\s+fuehle\s+mich|i\s+am|i'm|im\s+a|myself)\b|\bich\b\s+(?:(?:\w+)\s+){0,2}(?:" + "|".join(re.escape(w) for w in ALL_KNOWN_INSULTS) + r")\b",
-    re.IGNORECASE
-)
 
-# 7. DIREKTE ANSPRACHE & ZIELGERICHTETE BELEIDIGUNG
-# Pronomen für 2. Person (Gegenüber / Gruppe)
-DIRECT_TARGET_PRONOUNS = re.compile(
-    r"\b(du|dir|dich|dein|deine|deinem|deinen|deiner|deines|ihr|euch|euer|eure|eurem|euren|eures|eurer|you|u|ur|your|yours|yall|y'all)\b",
-    re.IGNORECASE
-)
+def _normalization_variants(token: str) -> set[str]:
+    """Erzeugt normalisierte Varianten eines einzelnen Tokens."""
+    value = unicodedata.normalize("NFKC", token).casefold()
+    value = value.translate(_HOMOGLYPHS)
 
-# Direkte Beleidigungsmuster mit Näheprüfung (1 bis 5 Wörter zwischen Adressierung und Beleidigung)
-DIRECT_INSULT_PROXIMITY_PATTERN = re.compile(
-    r"\b(du|ihr|you|yall|y'all)\s+(?:(?:\w+)\s+){0,4}(" + "|".join(re.escape(w) for w in ALL_KNOWN_INSULTS) + r")\b",
-    re.IGNORECASE
-)
-
-# Imperative Angriffe (z. B. "verpiss dich", "fick dich", "halt dein maul")
-IMPERATIVE_ATTACK_PATTERN = re.compile(
-    r"\b(verpiss\s+dich|fick\s+dich|halt['s\s]*(?:dein|deine|das|die)?\s*maul|halt\s+deine\s+fresse|fuck\s+you|fck\s+you|shut\s+the\s+fuck\s+up|stfu)\b",
-    re.IGNORECASE
-)
-
-# Pronomen für Dritte (3. Person)
-THIRD_PERSON_PRONOUNS = re.compile(
-    r"\b(er|sie|es|ihn|ihm|ihnen|der|die|das|dieser|diese|dieses|diesem|diesen|dieser|he|she|they|him|her|them)\b",
-    re.IGNORECASE
-)
-
-
-def _extract_profanities(content: str) -> tuple[bool, List[dict], List[str], dict]:
-    """
-    Findet Profanitäten mittels glin_profanity Filter sowie Hard-Trigger & Insult Heuristik.
-    """
-    res = profanity_filter.check_profanity(content)
-    matches = [m for m in res.get("matches", []) if m.get("word", "").lower() not in COMMON_FALSE_POSITIVES]
-    profane_words = [w for w in res.get("profane_words", []) if w.lower() not in COMMON_FALSE_POSITIVES]
-
-    # Zusätzlich bekannte Schimpfwörter prüfen (z. B. falls glin_profanity Pluralformen wie 'Hurensöhne' oder 'Idioten' übersieht)
-    for match in ALL_INSULTS_PATTERN.finditer(content):
-        word = match.group(0)
-        word_lower = word.lower()
-        if word_lower not in COMMON_FALSE_POSITIVES and not any(w.lower() == word_lower for w in profane_words):
-            profane_words.append(word)
-            matches.append({
-                "word": word,
-                "index": match.start(),
-                "severity": SeverityLevel.EXACT
-            })
-
-    # Auch imperative Beleidigungen (z. B. "verpiss dich", "halt dein maul") erfassen
-    for match in IMPERATIVE_ATTACK_PATTERN.finditer(content):
-        word = match.group(0)
-        word_lower = word.lower()
-        if word_lower not in COMMON_FALSE_POSITIVES and not any(w.lower() == word_lower for w in profane_words):
-            profane_words.append(word)
-            matches.append({
-                "word": word,
-                "index": match.start(),
-                "severity": SeverityLevel.EXACT
-            })
-
-    contains_profanity = len(profane_words) > 0
-    return contains_profanity, matches, profane_words, res
-
-
-def check_profanity_message(content: str) -> Dict[str, Any]:
-    """
-    Prüft einen Nachrichtentext auf Schimpfwörter / Profanity und klassifiziert das Ergebnis
-    unter Berücksichtigung des grammatikalischen Kontexts in 3 Kategorien:
-    
-    1. ACTION (is_clear = True, contains_profanity = True):
-       Eindeutig direkt gegen eine Person oder Gruppe gerichtete Beleidigung (z. B. "Du bist ein Hurensohn", "Ihr seid Hurensöhne").
-       Führt zur sofortigen Löschung und Verwarnung.
-       
-    2. REVIEW (is_clear = False, contains_profanity = True):
-       Mehrdeutige Fälle oder Beleidigungen über Dritte (z. B. "Er ist ein Hurensohn", freistehende Schimpfwörter).
-       Wird an das Moderationsteam zur Prüfung im Modlog weitergeleitet.
-       
-    3. IGNORE (contains_profanity = False, is_clear = False, outcome = "IGNORE"):
-       Selbstbezug / Selbstabwertung ("Ich bin so ein Hurensohn", "Ich bin ein Bastard", "Was bin ich für ein Vollidiot"),
-       Sachbezüge ("Hurensohn-Move", "Bastard-Aktion"), Komplimente mit Fluch-Verstärker ("fucking geil")
-       oder situative Ausrufe ("Fuck, mein Handy...").
-       Wird komplett ignoriert und erzeugt keinen Review-Eintrag.
-    """
-    if not content or not content.strip():
-        return {
-            "contains_profanity": False,
-            "outcome": "IGNORE",
-            "is_clear": False,
-            "matches": [],
-            "profane_words": [],
-            "matched_words": "",
-            "reason": "",
-            "raw_result": {"contains_profanity": False, "profane_words": [], "matches": []}
-        }
-
-    contains_profanity, matches, profane_words, raw_res = _extract_profanities(content)
-    if not contains_profanity:
-        return {
-            "contains_profanity": False,
-            "outcome": "IGNORE",
-            "is_clear": False,
-            "matches": [],
-            "profane_words": [],
-            "matched_words": "",
-            "reason": "",
-            "raw_result": raw_res
-        }
-
-    matched_words = ", ".join(profane_words)
-    reason = f"Beleidigungsfilter: {matched_words}"
-
-    profane_words_lower = [w.lower() for w in profane_words]
-    is_hard_trigger = any(
-        any(ht in w for ht in HARD_TRIGGERS) or (w in HARD_TRIGGERS)
-        for w in profane_words_lower
+    compact = re.sub(r"[^a-z0-9äöüßа-яё]", "", value)
+    translated = re.sub(
+        r"[^a-z0-9äöüßа-яё]",
+        "",
+        value.translate(_LEETSPEAK),
     )
-    is_exact = any(m.get("severity") == SeverityLevel.EXACT for m in matches)
 
-    # -------------------------------------------------------------
-    # Kontext-Analyse
-    # -------------------------------------------------------------
-    has_positive = bool(POSITIVE_CONTEXT_PATTERN.search(content))
-    has_self_ref = bool(SELF_REFERENCE_PATTERN.search(content))
-    has_direct_target = bool(DIRECT_TARGET_PRONOUNS.search(content))
-    has_compound = bool(COMPOUND_MODIFIER_PATTERN.search(content))
-    
-    # Prüfen, ob nur milde Füllwörter (z. B. "fuck", "shit") vorkommen
-    is_only_mild = all(w in MILD_FILLER_WORDS for w in profane_words_lower)
+    variants = {compact, translated}
 
-    # -------------------------------------------------------------
-    # DIREKTE ZIELGERICHTETE BELEIDIGUNG (ACTION-Kandidat)
-    # -------------------------------------------------------------
-    # Prüfen, ob eine direkte Ansprache mit Schimpfwort vorliegt
-    is_direct_insult = False
+    # Alternative häufige Schreibweise N4gga -> nigga.
+    if "4" in compact:
+        variants.add(compact.replace("4", "i"))
 
-    # 1. Direkte Näheprüfung: Pronomen der 2. Person gefolgt von Schimpfwort
-    if DIRECT_INSULT_PROXIMITY_PATTERN.search(content):
-        is_direct_insult = True
+    return {variant for variant in variants if variant}
 
-    # 2. Imperative Beleidigungen / Angriffe (z. B. "verpiss dich", "fick dich", "halt dein maul")
-    if IMPERATIVE_ATTACK_PATTERN.search(content):
-        is_direct_insult = True
 
-    # WICHTIG: Selbstbezug und Sachbezug ausschließen!
-    # Wenn Selbstbezug vorliegt ("Ich bin so ein Hurensohn", "Ich bin ein Bastard"),
-    # darf dies NIEMALS als direkte Beleidigung (ACTION) gewertet werden.
-    if has_self_ref:
-        # Falls kein explizites "du" / "ihr" vorkommt, ist es eindeutig Selbstbezug
-        if not bool(re.search(r"\b(du|ihr|you|yall|y'all)\b", content, re.IGNORECASE)):
-            is_direct_insult = False
+def normalize_token(token: str) -> str:
+    """Gibt eine bekannte normalisierte Variante bevorzugt zurück."""
+    variants = _normalization_variants(token)
 
-    # Wenn ein zusammengesetzter Sachbezug vorliegt ("Was für ein Hurensohn-Move"), keine direkte Personenbeleidigung
-    if has_compound:
-        is_direct_insult = False
+    for variant in sorted(variants):
+        if variant in ALL_KNOWN_INSULTS:
+            return variant
 
-    # -------------------------------------------------------------
-    # ENTSCHEIDUNG FINDEN (ACTION vs IGNORE vs REVIEW)
-    # -------------------------------------------------------------
-    # 1. ACTION: Eindeutig direkt gegen jemanden gerichtet, exact match und kein positiver/relativierender Kontext
-    if is_direct_insult and is_exact and not has_positive:
-        return {
-            "contains_profanity": True,
-            "outcome": "ACTION",
-            "is_clear": True,
-            "matches": matches,
-            "profane_words": profane_words,
-            "matched_words": matched_words,
-            "reason": reason,
-            "raw_result": raw_res
-        }
+    return sorted(variants)[0] if variants else ""
 
-    # 2. IGNORE: Vollständiger Ausschluss für harmlose / nicht-personenbezogene Verwendungen:
-    # - Positiver Kontext / Komplimente ("Das ist fucking geil", "Du bist fucking geil")
-    # - Selbstbezug / Selbstabwertung ("Ich bin so ein Hurensohn", "Ich bin ein Bastard", "Was bin ich für ein Vollidiot")
-    # - Sachbezüge / Modifikatoren von Aktionen ("Was für ein Hurensohn-Move", "Das war eine Bastard-Aktion")
-    # - Situative Flüche / reine Ausrufe ("Fuck, ich hab mein Handy vergessen", "Oh shit")
-    if has_positive or has_self_ref or has_compound or is_only_mild:
-        return {
-            "contains_profanity": False,
-            "outcome": "IGNORE",
-            "is_clear": False,
-            "matches": matches,
-            "profane_words": profane_words,
-            "matched_words": matched_words,
-            "reason": reason,
-            "raw_result": raw_res
-        }
 
-    # 3. REVIEW: Verbleibende mehrdeutige Fälle (z. B. Beleidigungen über Dritte wie "Er ist ein Hurensohn",
-    # oder freistehende Schimpfwörter ohne Kontext wie "Hurensohn!").
-    # Diese erfordern eine manuelle Moderationsprüfung.
+
+def _make_match(
+    word: str,
+    normalized_word: str,
+    index: int,
+    source: str,
+) -> dict[str, Any]:
     return {
-        "contains_profanity": True,
-        "outcome": "REVIEW",
+        "word": word,
+        "normalized_word": normalized_word,
+        "index": index,
+        "severity": SeverityLevel.EXACT,
+        "source": source,
+    }
+
+
+def _find_obfuscated_known_words(content: str) -> list[dict[str, Any]]:
+    """Findet bekannte Beleidigungs-Kandidaten inklusive Obfuscation."""
+    found: list[dict[str, Any]] = []
+
+    for match in _TOKEN_PATTERN.finditer(content):
+        original = match.group(0)
+        variants = _normalization_variants(original)
+
+        matched_variant = next(
+            (variant for variant in sorted(variants)
+             if variant in ALL_KNOWN_INSULTS),
+            None,
+        )
+
+        if matched_variant:
+            found.append(_make_match(
+                original,
+                matched_variant,
+                match.start(),
+                "normalization",
+            ))
+
+    return found
+
+
+def _find_threat_candidates(content: str) -> list[dict[str, Any]]:
+    """Findet Gewalt-/Drohungsbegriffe, ohne Absicht zu bewerten."""
+    found: list[dict[str, Any]] = []
+
+    for match in _TOKEN_PATTERN.finditer(content):
+        original = match.group(0)
+        variants = _normalization_variants(original)
+
+        matched_variant = None
+        for variant in sorted(variants):
+            for stem in THREAT_STEMS:
+                if variant.startswith(stem):
+                    matched_variant = variant
+                    break
+            if matched_variant:
+                break
+
+        if matched_variant:
+            found.append(_make_match(
+                original,
+                matched_variant,
+                match.start(),
+                "threat_fallback",
+            ))
+
+    for pattern in THREAT_PHRASE_PATTERNS:
+        for match in pattern.finditer(content):
+            phrase = match.group(0)
+            found.append(_make_match(
+                phrase,
+                phrase.casefold(),
+                match.start(),
+                "threat_phrase",
+            ))
+
+    return found
+
+
+# ---------------------------------------------------------------------------
+# Candidate Detection API
+# ---------------------------------------------------------------------------
+
+def _empty_result(
+    raw_result: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Erzeugt ein einheitliches Ergebnis ohne Moderationsentscheidung."""
+    return {
+        "contains_profanity": False,  # Legacy-Kompatibilität
+        "contains_candidate": False,
+        "candidate_types": [],
+        "outcome": "IGNORE",
+        "is_clear": False,
+        "matches": [],
+        "profane_words": [],
+        "matched_words": "",
+        "reason": "",
+        "raw_result": (
+            raw_result
+            if raw_result is not None
+            else {
+                "contains_profanity": False,
+                "contains_candidate": False,
+                "candidate_types": [],
+                "profane_words": [],
+                "matches": [],
+            }
+        ),
+    }
+
+
+
+def _extract_profanities(
+    content: str,
+) -> tuple[bool, list[dict[str, Any]], list[str], dict[str, Any]]:
+    """
+    Sammelt Kandidaten aus GLIN und den eigenen Fallbacks.
+
+    Diese Funktion bewertet niemals, ob ein Regelverstoß vorliegt.
+    Sie entscheidet nur, ob eine Nachricht an Qwen weitergegeben wird.
+    """
+    raw_result: dict[str, Any] = {}
+
+    # GLIN ist eine Vorauswahl. Bei einem GLIN-Fehler laufen die eigenen
+    # Fallbacks weiter, damit die AI-Prüfung nicht komplett ausfällt.
+    try:
+        result = profanity_filter.check_profanity(content)
+        if isinstance(result, dict):
+            raw_result = dict(result)
+        else:
+            raw_result = {
+                "error": "GLIN returned an unexpected result type",
+                "profane_words": [],
+                "matches": [],
+            }
+    except Exception as exc:
+        raw_result = {
+            "error": f"GLIN check failed: {type(exc).__name__}",
+            "profane_words": [],
+            "matches": [],
+        }
+
+    matches: list[dict[str, Any]] = []
+    profane_words: list[str] = []
+    candidate_types: set[str] = set()
+
+    def add_word(value: Any) -> None:
+        word = str(value).strip()
+        if not word or word.casefold() in COMMON_FALSE_POSITIVES:
+            return
+        if word not in profane_words:
+            profane_words.append(word)
+
+    glin_matches = raw_result.get("matches", [])
+    glin_words = raw_result.get("profane_words", [])
+
+    if not isinstance(glin_matches, (list, tuple)):
+        glin_matches = []
+    if not isinstance(glin_words, (list, tuple, set)):
+        glin_words = []
+
+    for item in glin_matches:
+        if not isinstance(item, dict):
+            continue
+
+        word = str(item.get("word", "")).strip()
+        if not word or word.casefold() in COMMON_FALSE_POSITIVES:
+            continue
+
+        matches.append(dict(item))
+        add_word(word)
+
+    for word in glin_words:
+        add_word(word)
+
+    # GLIN kann einen Kandidaten melden, ohne ein konkretes Wort zu liefern.
+    glin_candidate = bool(
+        raw_result.get("contains_profanity")
+        or raw_result.get("contains_candidate")
+        or matches
+        or profane_words
+    )
+    if glin_candidate:
+        candidate_types.add("glin")
+
+    # Eigene Beleidigungs-Fallbacks inklusive Leetspeak/Unicode.
+    for item in _find_obfuscated_known_words(content):
+        add_word(item["word"])
+
+        duplicate = any(
+            existing.get("source") == item["source"]
+            and existing.get("index") == item["index"]
+            for existing in matches
+        )
+        if not duplicate:
+            matches.append(item)
+
+        candidate_types.add("insult")
+
+    # Gewalt-/Drohungsbegriffe sind ebenfalls nur Kandidaten.
+    for item in _find_threat_candidates(content):
+        add_word(item["word"])
+
+        duplicate = any(
+            existing.get("source") == item["source"]
+            and existing.get("index") == item["index"]
+            for existing in matches
+        )
+        if not duplicate:
+            matches.append(item)
+
+        candidate_types.add("threat")
+
+    contains_candidate = bool(glin_candidate or matches or profane_words)
+
+    raw_result["contains_profanity"] = contains_candidate
+    raw_result["contains_candidate"] = contains_candidate
+    raw_result["candidate_types"] = sorted(candidate_types)
+    raw_result["profane_words"] = profane_words
+    raw_result["matches"] = matches
+
+    return contains_candidate, matches, profane_words, raw_result
+
+
+
+def check_profanity_message(content: str) -> dict[str, Any]:
+    """
+    Prüft ausschließlich auf mögliche Kandidaten.
+
+    Ein Treffer ist KEINE Verwarnung und KEINE Löschentscheidung.
+    Die endgültige Entscheidung trifft ausschließlich classify_insult().
+    """
+    if not isinstance(content, str) or not content.strip():
+        return _empty_result()
+
+    contains, matches, words, raw_result = _extract_profanities(content)
+
+    if not contains:
+        return _empty_result(raw_result)
+
+    candidate_types = raw_result.get("candidate_types", [])
+    matched_words = ", ".join(words)
+
+    return {
+        "contains_profanity": True,  # Legacy-Kompatibilität
+        "contains_candidate": True,
+        "candidate_types": candidate_types,
+        "outcome": "CANDIDATE",
         "is_clear": False,
         "matches": matches,
-        "profane_words": profane_words,
+        "profane_words": words,
         "matched_words": matched_words,
-        "reason": reason,
-        "raw_result": raw_res
+        "reason": (
+            f"Kandidat ({', '.join(candidate_types) or 'unknown'}): "
+            f"{matched_words or 'GLIN-Kandidat ohne Wortangabe'}"
+        ),
+        "raw_result": raw_result,
     }
+
+
+
+
+# ---------------------------------------------------------------------------
+# Astra AI HTTP Client
+# ---------------------------------------------------------------------------
+
+class AstraAIError(RuntimeError):
+    """Astra-AI-Service nicht erreichbar oder Antwort ungültig."""
+
+
+async def classify_insult(
+    content: str,
+    session: aiohttp.ClientSession,
+    context: list[dict[str, str]] | None = None,
+) -> bool:
+    """
+    Sendet Nachricht + Kontext an den Qwen-Chat-Completions-Endpunkt.
+
+    Rückgabe:
+        False = SAFE
+        True  = VIOLATION
+
+    Technische Fehler lösen AstraAIError aus und werden niemals als
+    VIOLATION interpretiert.
+    """
+    if not isinstance(content, str) or not content.strip():
+        return False
+
+    if session.closed:
+        raise AstraAIError("Die aiohttp-Session ist bereits geschlossen.")
+
+    endpoint = os.getenv("ASTRA_AI_URL", DEFAULT_AI_ENDPOINT).strip()
+    if not endpoint:
+        raise AstraAIError("ASTRA_AI_URL ist leer.")
+
+    system_prompt = _load_system_prompt()
+    if not system_prompt.strip():
+        raise AstraAIError("Der Astra-System-Prompt ist leer.")
+
+    # Nur die letzten drei Nachrichten verwenden; Autor und Inhalt begrenzen.
+    safe_context: list[dict[str, str]] = []
+    for entry in (context or [])[:3]:
+        if not isinstance(entry, dict):
+            continue
+
+        author = str(entry.get("author", "Unbekannt")).strip()[:100]
+        message = str(entry.get("content", "")).strip()[:500]
+
+        if message:
+            safe_context.append({
+                "author": author or "Unbekannt",
+                "content": message,
+            })
+
+    payload = {
+        "model": AI_MODEL,
+        "messages": [
+            {
+                "role": "system",
+                "content": system_prompt,
+            },
+            {
+                "role": "user",
+                "content": json.dumps(
+                    {
+                        "text": content,
+                        "context": safe_context,
+                    },
+                    ensure_ascii=False,
+                ),
+            },
+        ],
+        "temperature": 0,
+        "max_tokens": AI_MAX_TOKENS,
+        "stream": False,
+    }
+
+    # Explizites Request-Timeout: unabhängig von einem eventuell kürzeren
+    # Timeout der gemeinsam genutzten aiohttp-Session.
+    timeout = aiohttp.ClientTimeout(
+        total=60.0,
+        connect=3.0,
+        sock_connect=3.0,
+        sock_read=55.0,
+    )
+
+    try:
+        async with session.post(
+            endpoint,
+            json=payload,
+            timeout=timeout,
+        ) as response:
+            if response.status != 200:
+                body = await response.text()
+                raise AstraAIError(
+                    f"Qwen HTTP {response.status}: {body[:300]}"
+                )
+
+            try:
+                data = await response.json(content_type=None)
+            except (ValueError, TypeError) as exc:
+                raise AstraAIError(
+                    "Qwen hat keine gültige JSON-Antwort geliefert."
+                ) from exc
+
+    except asyncio.TimeoutError as exc:
+        raise AstraAIError(
+            "Qwen-Anfrage hat das Zeitlimit von 60 Sekunden überschritten."
+        ) from exc
+    except aiohttp.ClientError as exc:
+        raise AstraAIError(
+            f"Qwen-Verbindung fehlgeschlagen: {exc}"
+        ) from exc
+
+    if not isinstance(data, dict):
+        raise AstraAIError("Qwen-Antwort ist kein gültiges JSON-Objekt.")
+
+    try:
+        choices = data["choices"]
+        if not isinstance(choices, list) or not choices:
+            raise TypeError("choices ist leer oder ungültig")
+
+        result = choices[0]["message"]["content"]
+    except (KeyError, IndexError, TypeError) as exc:
+        raise AstraAIError(
+            "Unerwartetes Antwortformat des Qwen-Endpunkts."
+        ) from exc
+
+    if not isinstance(result, str):
+        raise AstraAIError("Qwen-Antwort enthält keinen Text.")
+
+    result = result.strip().upper()
+
+    if result == "SAFE":
+        return False
+
+    if result == "VIOLATION":
+        return True
+
+    raise AstraAIError(
+        f"Unerwartete Klassifizierung von Qwen: {result[:100]!r}"
+    )
