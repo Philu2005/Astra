@@ -520,38 +520,46 @@ def _extract_profanities(
 
 def check_profanity_message(content: str) -> dict[str, Any]:
     """
-    Prüft ausschließlich auf mögliche Kandidaten.
+    Erkennt zuerst Profanitäts-Kandidaten.
 
-    Ein Treffer ist KEINE Verwarnung und KEINE Löschentscheidung.
-    Die endgültige Entscheidung trifft ausschließlich classify_insult().
+    Nur wenn GLIN oder ein eigener Fallback mindestens einen Treffer findet,
+    wird die Nachricht als AI_REVIEW markiert. Nachrichten ohne Treffer
+    bleiben IGNORE und dürfen nicht an Qwen gesendet werden.
+
+    Die endgültige Entscheidung SAFE oder VIOLATION trifft ausschließlich
+    classify_insult().
     """
     if not isinstance(content, str) or not content.strip():
         return _empty_result()
 
     contains, matches, words, raw_result = _extract_profanities(content)
 
+    # WICHTIG: Kein Treffer = keine KI-Anfrage.
     if not contains:
         return _empty_result(raw_result)
 
-    candidate_types = raw_result.get("candidate_types", [])
+    candidate_types = list(raw_result.get("candidate_types", []))
     matched_words = ", ".join(words)
 
+    raw_result["ai_review_required"] = True
+
     return {
-        "contains_profanity": True,  # Legacy-Kompatibilität
+        # Legacy-Kompatibilität: True bedeutet "Kandidat gefunden / an Qwen".
+        # Es ist noch KEINE endgültige Moderationsentscheidung.
+        "contains_profanity": True,
         "contains_candidate": True,
         "candidate_types": candidate_types,
-        "outcome": "CANDIDATE",
+        "outcome": "AI_REVIEW",
         "is_clear": False,
         "matches": matches,
         "profane_words": words,
         "matched_words": matched_words,
         "reason": (
-            f"Kandidat ({', '.join(candidate_types) or 'unknown'}): "
-            f"{matched_words or 'GLIN-Kandidat ohne Wortangabe'}"
+            f"KI-Prüfung ({', '.join(candidate_types)}): "
+            f"{matched_words or 'GLIN-Kandidat'}"
         ),
         "raw_result": raw_result,
     }
-
 
 
 
@@ -695,3 +703,4 @@ async def classify_insult(
     raise AstraAIError(
         f"Unerwartete Klassifizierung von Qwen: {result[:100]!r}"
     )
+
