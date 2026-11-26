@@ -18,12 +18,14 @@ from utils.profanity import (
 
 logger = logging.getLogger(__name__)
 
+
 # =========================================================
 # ================= PROFANITY REVIEW VIEW =================
 # =========================================================
 
 class ProfanityReviewView(discord.ui.View):
-    def __init__(self, bot: commands.Bot, member: discord.Member, reason: str, message_content: str, filter_result: dict, message: discord.Message = None):
+    def __init__(self, bot: commands.Bot, member: discord.Member, reason: str, message_content: str,
+                 filter_result: dict, message: discord.Message = None):
         super().__init__(timeout=None)
         self.bot = bot
         self.member = member
@@ -36,11 +38,11 @@ class ProfanityReviewView(discord.ui.View):
         for item in self.children:
             if isinstance(item, discord.ui.Button):
                 item.disabled = True
-        
+
         embed = interaction.message.embeds[0]
         embed.add_field(name="📌 Entscheidung", value=status_text, inline=False)
         embed.color = discord.Color.greyple()
-        
+
         await interaction.response.edit_message(embed=embed, view=self)
 
     @discord.ui.button(label="Annehmen", style=discord.ButtonStyle.success, emoji="✅")
@@ -84,6 +86,7 @@ class ProfanityReviewView(discord.ui.View):
                 )
 
                 # 2. Modlog über Warnung (nicht Automod-Eskalation selbst)
+                log_channel = None
                 await cursor.execute(
                     "SELECT channelID FROM modlog WHERE serverID=%s",
                     (interaction.guild.id,)
@@ -103,7 +106,7 @@ class ProfanityReviewView(discord.ui.View):
                             inline=False
                         )
                         log_embed.add_field(name="📄 Grund", value=self.reason, inline=False)
-                        log_embed.set_author(name=self.member, icon_url=self.member.avatar)
+                        log_embed.set_author(name=self.member, icon_url=self.member.display_avatar.url)
                         await log_channel.send(embed=log_embed)
 
                 # 3. Automod Eskalations-Check
@@ -123,7 +126,8 @@ class ProfanityReviewView(discord.ui.View):
                                 await self.member.ban(reason="Automod: Beleidigungsfilter")
                             elif action == "Timeout":
                                 duration = timeout_seconds if timeout_seconds else 30
-                                await self.member.timeout(timedelta(seconds=int(duration)), reason="Automod: Beleidigungsfilter")
+                                await self.member.timeout(timedelta(seconds=int(duration)),
+                                                          reason="Automod: Beleidigungsfilter")
 
                             # Automod Log
                             if log_channel:
@@ -133,18 +137,20 @@ class ProfanityReviewView(discord.ui.View):
                                     timestamp=discord.utils.utcnow()
                                 )
                                 auto_embed.add_field(name="👤 Member", value=self.member.mention, inline=False)
-                                auto_embed.add_field(name="📊 Verwarnungen", value=f"{warnid} / {warn_limit}", inline=True)
+                                auto_embed.add_field(name="📊 Verwarnungen", value=f"{warnid} / {warn_limit}",
+                                                     inline=True)
                                 auto_embed.add_field(name="⚙️ Aktion", value=action, inline=True)
-                                auto_embed.add_field(name="🔔 Auslöser", value="Beleidigungsfilter (Bestätigt)", inline=False)
+                                auto_embed.add_field(name="🔔 Auslöser", value="Beleidigungsfilter (Bestätigt)",
+                                                     inline=False)
                                 await log_channel.send(embed=auto_embed)
                             break
+
 
 # =========================================================
 # ================= AUTOMOD SETUP VIEW(Components V2) ====================
 # =========================================================
 
 class AutomodSetupView(discord.ui.LayoutView):
-
     TOTAL_STEPS = 4
 
     def __init__(self, bot: commands.Bot, invoker: discord.User):
@@ -207,7 +213,6 @@ class AutomodSetupView(discord.ui.LayoutView):
     async def _already_configured(self, guild_id: int) -> bool:
         async with self.bot.pool.acquire() as conn:
             async with conn.cursor() as cursor:
-
                 # Warn-System
                 await cursor.execute(
                     "SELECT guildID FROM automod WHERE guildID=%s LIMIT 1",
@@ -820,8 +825,8 @@ class AutomodConfigView(discord.ui.LayoutView):
 
         container.add_item(discord.ui.TextDisplay(
             "# ⚙️ Automod Konfiguration\n\n"
-                "<:Astra_light_on:1141303864134467675> "
-                "Hier kannst du bestehende Moderations-Regeln anpassen."
+            "<:Astra_light_on:1141303864134467675> "
+            "Hier kannst du bestehende Moderations-Regeln anpassen."
         ))
 
         container.add_item(discord.ui.Separator())
@@ -914,7 +919,6 @@ class AutomodConfigView(discord.ui.LayoutView):
         async def remove_rule_cb(interaction):
 
             class RemoveModal(discord.ui.Modal, title="Warn-Regel entfernen"):
-
                 warns = discord.ui.TextInput(label="Warn Grenze")
 
                 def __init__(self, parent):
@@ -1294,13 +1298,14 @@ class Automod(app_commands.Group):
             view=ConfirmReset(self.bot),
             ephemeral=True
         )
+
+
 # =========================================================
 # ===================== AUTOMOD COG =======================
 # =========================================================
 
 @app_commands.context_menu(name="Warn")
 async def warn_user_context(interaction: discord.Interaction, member: discord.Member):
-
     if not interaction.user.guild_permissions.moderate_members:
         return await interaction.response.send_message("❌ Keine Rechte.", ephemeral=True)
 
@@ -1420,7 +1425,6 @@ async def warn_user_context(interaction: discord.Interaction, member: discord.Me
 
 @app_commands.context_menu(name="Unwarn")
 async def unwarn_user_context(interaction: discord.Interaction, member: discord.Member):
-
     if not interaction.user.guild_permissions.moderate_members:
         await interaction.response.send_message("❌ Keine Rechte.", ephemeral=True)
         return
@@ -1505,6 +1509,150 @@ class Warn(commands.Cog):
         if session and not session.closed:
             await session.close()
 
+    async def execute_automod_action(
+            self,
+            guild: discord.Guild,
+            member: discord.Member,
+            reason: str,
+            log_channel: Optional[discord.TextChannel] = None,
+    ) -> None:
+        """Speichert einen KI-Verstoß als Warnung und prüft die Automod-Eskalation."""
+
+        # 1. Nächste Warn-ID bestimmen und Warnung speichern.
+        async with self.bot.pool.acquire() as conn:
+            async with conn.cursor() as cursor:
+                await cursor.execute(
+                    """
+                    SELECT COALESCE(MAX(warnID), 0)
+                    FROM warns
+                    WHERE userID = %s
+                      AND guildID = %s
+                    """,
+                    (member.id, guild.id),
+                )
+                count_row = await cursor.fetchone()
+                warnid = (int(count_row[0]) if count_row and count_row[0] is not None else 0) + 1
+
+                await cursor.execute(
+                    """
+                    INSERT INTO warns (guildID, userID, reason, warnID)
+                    VALUES (%s, %s, %s, %s)
+                    """,
+                    (guild.id, member.id, reason, warnid),
+                )
+
+                # 2. Verwarnung im Modlog protokollieren.
+                if log_channel is None:
+                    await cursor.execute(
+                        "SELECT channelID FROM modlog WHERE serverID = %s",
+                        (guild.id,),
+                    )
+                    modlog_row = await cursor.fetchone()
+                    if modlog_row:
+                        log_channel = guild.get_channel(int(modlog_row[0]))
+
+                if log_channel is not None:
+                    warn_embed = discord.Embed(
+                        colour=discord.Colour.orange(),
+                        description=f"{member} (`{member.id}`) wurde automatisch verwarnt.",
+                        timestamp=discord.utils.utcnow(),
+                    )
+                    warn_embed.add_field(
+                        name="👤 User",
+                        value=member.mention,
+                        inline=False,
+                    )
+                    warn_embed.add_field(
+                        name="📄 Grund",
+                        value=reason[:1024],
+                        inline=False,
+                    )
+                    warn_embed.add_field(
+                        name="📊 Warn-ID",
+                        value=str(warnid),
+                        inline=True,
+                    )
+                    warn_embed.set_author(
+                        name=member,
+                        icon_url=member.display_avatar.url,
+                    )
+                    await log_channel.send(embed=warn_embed)
+
+                # 3. Eskalationsregeln laden.
+                await cursor.execute(
+                    """
+                    SELECT action, warns, timeout_seconds
+                    FROM automod
+                    WHERE guildID = %s
+                    """,
+                    (guild.id,),
+                )
+                rules = await cursor.fetchall()
+
+        if not rules:
+            return
+
+        # Höchste erreichte Warn-Schwelle zuerst ausführen.
+        rules = sorted(rules, key=lambda row: int(row[1]), reverse=True)
+
+        for action, warn_limit, timeout_seconds in rules:
+            warn_limit = int(warn_limit)
+            if warnid < warn_limit:
+                continue
+
+            action_name = str(action).strip().capitalize()
+            automod_reason = "Automod: KI-Beleidigungsfilter"
+
+            if action_name == "Kick":
+                await member.kick(reason=automod_reason)
+            elif action_name == "Ban":
+                await member.ban(reason=automod_reason)
+            elif action_name == "Timeout":
+                duration = int(timeout_seconds or 30)
+                duration = max(1, min(duration, 2_419_200))
+                await member.timeout(
+                    timedelta(seconds=duration),
+                    reason=automod_reason,
+                )
+            else:
+                logger.warning(
+                    "Unbekannte Automod-Aktion '%s' für Guild %s",
+                    action,
+                    guild.id,
+                )
+                break
+
+            # 4. Ausgelöste Eskalation protokollieren.
+            if log_channel is not None:
+                auto_embed = discord.Embed(
+                    title="🤖 Automod ausgelöst",
+                    colour=discord.Colour.dark_orange(),
+                    timestamp=discord.utils.utcnow(),
+                )
+                auto_embed.add_field(
+                    name="👤 Member",
+                    value=member.mention,
+                    inline=False,
+                )
+                auto_embed.add_field(
+                    name="📊 Verwarnungen",
+                    value=f"{warnid} / {warn_limit}",
+                    inline=True,
+                )
+                auto_embed.add_field(
+                    name="⚙️ Aktion",
+                    value=action_name,
+                    inline=True,
+                )
+                auto_embed.add_field(
+                    name="🔔 Auslöser",
+                    value="KI-Beleidigungsfilter",
+                    inline=False,
+                )
+                await log_channel.send(embed=auto_embed)
+
+            # Pro Verstoß nur die höchste erreichte Eskalationsstufe.
+            break
 
     @commands.Cog.listener()
     async def on_message(self, msg: discord.Message) -> None:
@@ -1531,8 +1679,8 @@ class Warn(commands.Cog):
                             1 for char in msg.content if char.isupper()
                         )
                         uppercase_percent = (
-                            uppercase_count / len(msg.content)
-                        ) * 100
+                                                    uppercase_count / len(msg.content)
+                                            ) * 100
 
                         if round(uppercase_percent) > percent_limit:
                             caps_triggered = True
@@ -1672,9 +1820,9 @@ class Warn(commands.Cog):
             context_messages = []
 
             async for previous_message in msg.channel.history(
-                limit=8,
-                before=msg,
-                oldest_first=False,
+                    limit=8,
+                    before=msg,
+                    oldest_first=False,
             ):
                 if previous_message.author.bot or not previous_message.content:
                     continue
@@ -1810,7 +1958,6 @@ class Warn(commands.Cog):
                 await warning_message.delete()
             except discord.HTTPException:
                 pass
-
 
     @app_commands.command(name="warn", description="Warne einen User.")
     @app_commands.guild_only()
