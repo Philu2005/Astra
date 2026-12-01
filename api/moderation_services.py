@@ -267,6 +267,159 @@ async def save_automod_config(
 
 
 # -----------------------------
+# BLACKLIST – DEDIZIERTE HILFSFUNKTIONEN
+# -----------------------------
+
+
+async def get_blacklist(pool, guild_id: int) -> dict:
+    """Liest Blacklist-Status und -Wörter eines Servers.
+
+    Rückgabeform:
+      {"enabled": bool, "words": [str, ...]}
+    """
+    enabled = False
+    words: list[str] = []
+    async with pool.acquire() as conn:
+        async with conn.cursor() as cur:
+            try:
+                await cur.execute(
+                    "SELECT status FROM blacklist_settings WHERE serverID=%s",
+                    (guild_id,),
+                )
+                row = await cur.fetchone()
+                enabled = bool(row[0]) if row else False
+            except Exception:
+                enabled = False
+
+            try:
+                await cur.execute(
+                    "SELECT word FROM blacklist_words WHERE serverID=%s",
+                    (guild_id,),
+                )
+                words = [str(w or "") for (w,) in (await cur.fetchall() or [])]
+            except Exception:
+                words = []
+
+    return {"enabled": enabled, "words": words}
+
+
+async def set_blacklist_status(pool, guild_id: int, status: int) -> int:
+    """Setzt den Aktivierungsstatus (0/1) ohne die Wörter zu verändern.
+
+    Gibt den gespeicherten Status (0/1) zurück.
+    """
+    value = 1 if int(status) == 1 else 0
+    async with pool.acquire() as conn:
+        async with conn.cursor() as cur:
+            try:
+                await conn.begin()
+                await cur.execute(
+                    "DELETE FROM blacklist_settings WHERE serverID=%s",
+                    (guild_id,),
+                )
+                await cur.execute(
+                    "INSERT INTO blacklist_settings (serverID, status) VALUES (%s,%s)",
+                    (guild_id, value),
+                )
+                await conn.commit()
+            except Exception:
+                try:
+                    await conn.rollback()
+                except Exception:
+                    pass
+                raise
+    return value
+
+
+async def add_blacklist_words(pool, guild_id: int, words: Iterable[str]) -> int:
+    """Fügt mehrere Wörter dedupliziert hinzu. Rückgabe: Anzahl neu eingefügter Wörter."""
+    # Vorbereiten und filtern
+    cleaned: list[str] = []
+    seen = set()
+    for w in words or []:
+        s = str(w).strip()
+        if not s:
+            continue
+        if len(s) > 255:
+            s = s[:255]
+        if s.lower() in seen:
+            continue
+        seen.add(s.lower())
+        cleaned.append(s)
+
+    if not cleaned:
+        return 0
+
+    inserted = 0
+    async with pool.acquire() as conn:
+        async with conn.cursor() as cur:
+            try:
+                await conn.begin()
+                # Existierende Wörter laden, um Duplikate (case-insensitive) zu vermeiden
+                await cur.execute(
+                    "SELECT word FROM blacklist_words WHERE serverID=%s",
+                    (guild_id,),
+                )
+                existing = {str(w or "").lower() for (w,) in (await cur.fetchall() or [])}
+
+                for s in cleaned:
+                    if s.lower() in existing:
+                        continue
+                    await cur.execute(
+                        "INSERT INTO blacklist_words (serverID, word) VALUES (%s,%s)",
+                        (guild_id, s),
+                    )
+                    inserted += 1
+
+                await conn.commit()
+            except Exception:
+                try:
+                    await conn.rollback()
+                except Exception:
+                    pass
+                raise
+
+    return inserted
+
+
+async def remove_blacklist_words(pool, guild_id: int, words: Iterable[str]) -> int:
+    """Entfernt mehrere Wörter (case-insensitive). Rückgabe: Anzahl gelöschter Reihen."""
+    cleaned = {str(w).strip().lower() for w in (words or []) if str(w).strip()}
+    if not cleaned:
+        return 0
+
+    deleted = 0
+    async with pool.acquire() as conn:
+        async with conn.cursor() as cur:
+            try:
+                await conn.begin()
+                # Hole aktuelle Wörter inkl. ihrer originalen Schreibweise
+                await cur.execute(
+                    "SELECT word FROM blacklist_words WHERE serverID=%s",
+                    (guild_id,),
+                )
+                current = [str(w or "") for (w,) in (await cur.fetchall() or [])]
+                to_delete = [w for w in current if w.lower() in cleaned]
+
+                for s in to_delete:
+                    await cur.execute(
+                        "DELETE FROM blacklist_words WHERE serverID=%s AND word=%s",
+                        (guild_id, s),
+                    )
+                    deleted += cur.rowcount or 0
+
+                await conn.commit()
+            except Exception:
+                try:
+                    await conn.rollback()
+                except Exception:
+                    pass
+                raise
+
+    return int(deleted)
+
+
+# -----------------------------
 # MODLOG KONFIGURATION
 # -----------------------------
 

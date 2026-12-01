@@ -8,13 +8,8 @@ import os
 from utils.branding import get_current_colour
 
 import logging
-import aiohttp
-
-from utils.profanity import (
-    check_profanity_message,
-    classify_insult,
-    AstraAIError,
-)
+import re
+import time
 
 logger = logging.getLogger(__name__)
 
@@ -1123,6 +1118,14 @@ class AutomodConfigView(discord.ui.LayoutView):
                         (self.guild.id, new_status, new_status)
                     )
 
+            # Cache invalidieren, damit der Bot den neuen Status sofort nutzt
+            warn_cog = self.bot.get_cog("Warn")
+            if warn_cog:
+                try:
+                    warn_cog._bl_cache.pop(self.guild.id, None)
+                except Exception:
+                    pass
+
             await self.refresh_view(interaction)
 
         toggle_blacklist.callback = toggle_blacklist_cb
@@ -1134,13 +1137,203 @@ class AutomodConfigView(discord.ui.LayoutView):
                 "## Beleidigungsfilter\n\n"
                 f"{status_emoji} Status: **{status_text}**\n\n"
                 "<:Astra_light_on:1141303864134467675> "
-                "Schützt deinen Server automatisch vor Beleidigungen und Schimpfwörtern. "
-                "Unterstützt Deutsch, Englisch und Slang mit Kontext-Erkennung."
+                "Manueller Blacklist-Filter: Hier kannst du Wörter definieren, "
+                "die auf deinem Server nicht erlaubt sind."
             ),
             accessory=toggle_blacklist
         )
 
         container.add_item(blacklist_section)
+
+        # ---------- WORD MANAGEMENT BUTTONS ----------
+        add_words_btn = discord.ui.Button(
+            label="Wörter hinzufügen",
+            emoji="➕",
+            style=discord.ButtonStyle.primary,
+            custom_id="automod_config_blacklist_add"
+        )
+
+        remove_words_btn = discord.ui.Button(
+            label="Wörter entfernen",
+            emoji="➖",
+            style=discord.ButtonStyle.secondary,
+            custom_id="automod_config_blacklist_remove"
+        )
+
+        show_words_btn = discord.ui.Button(
+            label="Wörter anzeigen",
+            emoji="📜",
+            style=discord.ButtonStyle.secondary,
+            custom_id="automod_config_blacklist_show"
+        )
+
+        async def invalidate_bl_cache():
+            warn_cog = self.bot.get_cog("Warn")
+            if warn_cog:
+                try:
+                    warn_cog._bl_cache.pop(self.guild.id, None)
+                except Exception:
+                    pass
+
+        async def add_words_cb(interaction):
+            if not (interaction.user.guild_permissions.administrator or interaction.user.id == self.invoker.id):
+                return await interaction.response.send_message(
+                    "<:Astra_x:1141303954555289600> Keine Berechtigung.", ephemeral=True
+                )
+
+            class AddWordsModal(discord.ui.Modal, title="Blacklist – Wörter hinzufügen"):
+                words = discord.ui.TextInput(
+                    label="Wörter (ein Wort pro Zeile)",
+                    style=discord.TextStyle.paragraph,
+                    placeholder="z.B.\nhurensohn\nbastard\narschloch",
+                )
+
+                def __init__(self, parent):
+                    super().__init__()
+                    self.parent = parent
+
+                async def on_submit(self, inter: discord.Interaction):
+                    lines = [s.strip() for s in str(self.words.value or "").splitlines()]
+                    items = []
+                    seen = set()
+                    for s in lines:
+                        if not s:
+                            continue
+                        s = s[:255]
+                        key = s.casefold()
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                        items.append(s)
+
+                    if not items:
+                        return await inter.response.send_message(
+                            "<:Astra_x:1141303954555289600> Keine gültigen Wörter angegeben.",
+                            ephemeral=True,
+                        )
+
+                    inserted = 0
+                    async with self.parent.bot.pool.acquire() as conn:
+                        async with conn.cursor() as cursor:
+                            await cursor.execute(
+                                "SELECT word FROM blacklist_words WHERE serverID=%s",
+                                (self.parent.guild.id,)
+                            )
+                            existing = {str(w or "").casefold() for (w,) in (await cursor.fetchall() or [])}
+                            for w in items:
+                                if w.casefold() in existing:
+                                    continue
+                                await cursor.execute(
+                                    "INSERT INTO blacklist_words (serverID, word) VALUES (%s,%s)",
+                                    (self.parent.guild.id, w)
+                                )
+                                inserted += 1
+
+                    await invalidate_bl_cache()
+                    await inter.response.send_message(
+                        f"<:Astra_accept:1141303821176422460> {inserted} Wort/Wörter hinzugefügt.",
+                        ephemeral=True,
+                    )
+
+            await interaction.response.send_modal(AddWordsModal(self))
+
+        async def remove_words_cb(interaction):
+            if not (interaction.user.guild_permissions.administrator or interaction.user.id == self.invoker.id):
+                return await interaction.response.send_message(
+                    "<:Astra_x:1141303954555289600> Keine Berechtigung.", ephemeral=True
+                )
+
+            class RemoveWordsModal(discord.ui.Modal, title="Blacklist – Wörter entfernen"):
+                words = discord.ui.TextInput(
+                    label="Wörter (ein Wort pro Zeile)",
+                    style=discord.TextStyle.paragraph,
+                    placeholder="z.B.\nhurensohn\nbastard\narschloch",
+                )
+
+                def __init__(self, parent):
+                    super().__init__()
+                    self.parent = parent
+
+                async def on_submit(self, inter: discord.Interaction):
+                    lines = [s.strip() for s in str(self.words.value or "").splitlines()]
+                    targets = {s.casefold() for s in lines if s.strip()}
+                    if not targets:
+                        return await inter.response.send_message(
+                            "<:Astra_x:1141303954555289600> Keine gültigen Wörter angegeben.",
+                            ephemeral=True,
+                        )
+
+                    deleted = 0
+                    async with self.parent.bot.pool.acquire() as conn:
+                        async with conn.cursor() as cursor:
+                            await cursor.execute(
+                                "SELECT word FROM blacklist_words WHERE serverID=%s",
+                                (self.parent.guild.id,)
+                            )
+                            current = [str(w or "") for (w,) in (await cursor.fetchall() or [])]
+                            to_delete = [w for w in current if w.casefold() in targets]
+                            for w in to_delete:
+                                await cursor.execute(
+                                    "DELETE FROM blacklist_words WHERE serverID=%s AND word=%s",
+                                    (self.parent.guild.id, w)
+                                )
+                                deleted += 1
+
+                    await invalidate_bl_cache()
+                    await inter.response.send_message(
+                        f"<:Astra_accept:1141303821176422460> {deleted} Wort/Wörter entfernt.",
+                        ephemeral=True,
+                    )
+
+            await interaction.response.send_modal(RemoveWordsModal(self))
+
+        async def show_words_cb(interaction):
+            if not (interaction.user.guild_permissions.administrator or interaction.user.id == self.invoker.id):
+                return await interaction.response.send_message(
+                    "<:Astra_x:1141303954555289600> Keine Berechtigung.", ephemeral=True
+                )
+
+            async with self.bot.pool.acquire() as conn:
+                async with conn.cursor() as cursor:
+                    await cursor.execute(
+                        "SELECT word FROM blacklist_words WHERE serverID=%s ORDER BY word ASC",
+                        (self.guild.id,)
+                    )
+                    rows = [str(w or "") for (w,) in (await cursor.fetchall() or [])]
+
+            if not rows:
+                return await interaction.response.send_message(
+                    "<:Astra_x:1141303954555289600> Keine Wörter hinterlegt.",
+                    ephemeral=True,
+                )
+
+            # Chunking auf 1900 Zeichen pro Nachricht
+            header = f"Insgesamt {len(rows)} Wörter:\n\n"
+            content = "\n".join(f"• {w}" for w in rows)
+            chunks = []
+            cur = ""
+            for line in content.splitlines(True):
+                if len(header) + len(cur) + len(line) > 1900:
+                    chunks.append(header + cur)
+                    cur = ""
+                cur += line
+            if cur:
+                chunks.append(header + cur)
+
+            # Erste Antwort
+            await interaction.response.send_message(chunks[0], ephemeral=True)
+            # Rest als Followups
+            for more in chunks[1:10]:  # Sicherheitslimit auf 10 Nachrichten
+                try:
+                    await interaction.followup.send(more, ephemeral=True)
+                except discord.HTTPException:
+                    break
+
+        add_words_btn.callback = add_words_cb
+        remove_words_btn.callback = remove_words_cb
+        show_words_btn.callback = show_words_cb
+
+        container.add_item(discord.ui.ActionRow(add_words_btn, remove_words_btn, show_words_btn))
         self.add_item(container)
 
     # =========================================================
@@ -1494,20 +1687,66 @@ async def unwarn_user_context(interaction: discord.Interaction, member: discord.
 class Warn(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
+        # Cache: guild_id -> {"ts": epoch, "enabled": int(0/1), "words": set[str], "regex": Pattern}
+        self._bl_cache: dict[int, dict] = {}
+        self._bl_ttl_seconds = 30
 
     async def cog_load(self):
-        timeout = aiohttp.ClientTimeout(
-            total=30.0,
-            connect=2.0,
-            sock_connect=2.0,
-            sock_read=28.0,
-        )
-        self.ai_session = aiohttp.ClientSession(timeout=timeout)
+        # Keine KI-Initialisierung mehr erforderlich.
+        # Sicherstellen, dass der Cache leer ist beim Laden.
+        self._bl_cache.clear()
 
     async def cog_unload(self):
-        session = getattr(self, "ai_session", None)
-        if session and not session.closed:
-            await session.close()
+        # Keine KI-Resourcen mehr zu schließen.
+        self._bl_cache.clear()
+
+    # =============================
+    # Blacklist-Utilities
+    # =============================
+    def _compile_blacklist_regex(self, words: list[str]) -> re.Pattern | None:
+        cleaned = []
+        for w in words:
+            s = str(w).strip()
+            if not s:
+                continue
+            # Escape für Regex und Begrenzung der Länge
+            s = re.escape(s[:255])
+            cleaned.append(s)
+        if not cleaned:
+            return None
+        # Wortgrenzen nutzen, um unbeabsichtigte Teiltreffer zu vermeiden
+        pattern = r"(?:\\b(?:" + "|".join(cleaned) + r")\\b)"
+        try:
+            return re.compile(pattern, re.IGNORECASE | re.UNICODE)
+        except re.error:
+            return None
+
+    async def _get_blacklist(self, guild_id: int) -> tuple[int, list[str], re.Pattern | None]:
+        now = time.time()
+        cached = self._bl_cache.get(guild_id)
+        if cached and (now - cached.get("ts", 0)) <= self._bl_ttl_seconds:
+            return int(cached.get("enabled", 0)), list(cached.get("words", [])), cached.get("regex")
+
+        enabled = 0
+        words: list[str] = []
+        async with self.bot.pool.acquire() as conn:
+            async with conn.cursor() as cursor:
+                await cursor.execute(
+                    "SELECT status FROM blacklist_settings WHERE serverID=%s",
+                    (guild_id,),
+                )
+                row = await cursor.fetchone()
+                enabled = int(row[0]) if row else 0
+
+                await cursor.execute(
+                    "SELECT word FROM blacklist_words WHERE serverID=%s",
+                    (guild_id,),
+                )
+                words = [str(w or "") for (w,) in (await cursor.fetchall() or [])]
+
+        regex = self._compile_blacklist_regex(words)
+        self._bl_cache[guild_id] = {"ts": now, "enabled": enabled, "words": words, "regex": regex}
+        return enabled, words, regex
 
     async def execute_automod_action(
             self,
@@ -1601,7 +1840,7 @@ class Warn(commands.Cog):
                 continue
 
             action_name = str(action).strip().capitalize()
-            automod_reason = "Automod: KI-Beleidigungsfilter"
+            automod_reason = "Automod: Blacklist-Filter"
 
             if action_name == "Kick":
                 await member.kick(reason=automod_reason)
@@ -1646,7 +1885,7 @@ class Warn(commands.Cog):
                 )
                 auto_embed.add_field(
                     name="🔔 Auslöser",
-                    value="KI-Beleidigungsfilter",
+                    value="Blacklist-Filter",
                     inline=False,
                 )
                 await log_channel.send(embed=auto_embed)
@@ -1783,17 +2022,8 @@ class Warn(commands.Cog):
                                         pass
 
                 # ---------------------------------------------------------
-                # BLACKLIST STATUS UND MODLOG FÜR KI LADEN
+                # BLACKLIST PRÜFUNG (manuell, ohne KI)
                 # ---------------------------------------------------------
-                await cursor.execute(
-                    "SELECT status FROM blacklist_settings WHERE serverID = %s",
-                    (msg.guild.id,),
-                )
-                blacklist_row = await cursor.fetchone()
-
-                if not blacklist_row or blacklist_row[0] != 1:
-                    return
-
                 await cursor.execute(
                     "SELECT channelID FROM modlog WHERE serverID = %s",
                     (msg.guild.id,),
@@ -1805,89 +2035,19 @@ class Warn(commands.Cog):
         if caps_triggered:
             return
 
-        # ---------------------------------------------------------
-        # AI-BASED INSULT CLASSIFICATION
-        # ---------------------------------------------------------
-        candidate = check_profanity_message(msg.content)
-
-        if not candidate.get("contains_profanity"):
+        enabled, words, regex = await self._get_blacklist(msg.guild.id)
+        if enabled != 1 or not regex:
             return
 
-        # ---------------------------------------------------------
-        # CONTEXT FÜR DIE KI LADEN
-        # ---------------------------------------------------------
-        try:
-            context_messages = []
-
-            async for previous_message in msg.channel.history(
-                    limit=8,
-                    before=msg,
-                    oldest_first=False,
-            ):
-                if previous_message.author.bot or not previous_message.content:
-                    continue
-
-                context_messages.append(
-                    {
-                        "author": str(previous_message.author),
-                        "content": previous_message.content[:500],
-                    }
-                )
-
-                if len(context_messages) >= 3:
-                    break
-
-        except discord.HTTPException:
-            logger.warning(
-                "Nachrichtenkontext konnte nicht geladen werden "
-                "(Guild %s, Message %s). KI wird ohne Kontext aufgerufen.",
-                msg.guild.id,
-                msg.id,
-            )
-            context_messages = []
-
-        # ---------------------------------------------------------
-        # QWEN KI-KLASSIFIZIERUNG
-        # ---------------------------------------------------------
-        try:
-            is_insult = await classify_insult(
-                content=msg.content,
-                session=self.ai_session,
-                context=context_messages,
-            )
-
-        except (AstraAIError, aiohttp.ClientError, asyncio.TimeoutError) as exc:
-            logger.warning(
-                "AI-Beleidigungsklassifizierung fehlgeschlagen "
-                "(Guild %s, Message %s): %s",
-                msg.guild.id,
-                msg.id,
-                exc,
-            )
+        content = msg.content or ""
+        m = regex.search(content)
+        if not m:
             return
 
-        except Exception:
-            logger.exception(
-                "Unerwarteter Fehler bei der KI-Klassifizierung "
-                "(Guild %s, Message %s)",
-                msg.guild.id,
-                msg.id,
-            )
-            return
-
-        # ---------------------------------------------------------
-        # SAFE: KEINE MODERATION
-        # ---------------------------------------------------------
-        if is_insult is not True:
-            return
-
-        # ---------------------------------------------------------
-        # VIOLATION: NACHRICHT ENTFERNEN
-        # ---------------------------------------------------------
+        matched_word = m.group(0)
         reason = (
-            "Beleidigung durch den KI-gestützten Beleidigungsfilter erkannt. "
-            f"Erkannte Kandidaten: "
-            f"{candidate.get('matched_words') or 'nicht angegeben'}"
+            "Nachricht enthielt ein durch den Blacklist-Filter gesperrtes Wort: "
+            f"`{matched_word}`"
         )
 
         log_channel = None
@@ -1931,7 +2091,7 @@ class Warn(commands.Cog):
             warning_message = None
 
         # ---------------------------------------------------------
-        # KI-VERSTOSS AN WARN-/ESKALATIONSSYSTEM ÜBERGEBEN
+        # VERSTOSS AN WARN-/ESKALATIONSSYSTEM ÜBERGEBEN
         # ---------------------------------------------------------
         try:
             await self.execute_automod_action(

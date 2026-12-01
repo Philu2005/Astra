@@ -27,6 +27,10 @@ from api.moderation_services import (
     save_automod_config as svc_save_automod,
     get_modlog_channel as svc_get_modlog,
     set_modlog_channel as svc_set_modlog,
+    get_blacklist as svc_get_blacklist,
+    set_blacklist_status as svc_set_blacklist_status,
+    add_blacklist_words as svc_add_blacklist_words,
+    remove_blacklist_words as svc_remove_blacklist_words,
 )
 # duplicate import removed; kept single import from utils.bot_bridge above
 
@@ -1254,6 +1258,150 @@ def put_modlog(guild_id: int):
         return jsonify(success=False, error="Failed to save modlog config"), 500
 
     return jsonify(success=True), 200
+
+
+# ---------------------------------------------
+# Moderation: Blacklist (Status & Wörter)
+# ---------------------------------------------
+
+
+def _require_guild_and_perm_for_blacklist(guild_id: int):
+    """Hilfsfunktion für wiederholte Prüfungen (bereit/Server/Berechtigung)."""
+    if not is_bot_ready():
+        return None, (jsonify(success=False, error="Service not ready"), 503)
+
+    raw_user_id = request.args.get("user_id")
+    user_id = validate_user_id(raw_user_id)
+    if user_id is None:
+        return None, (jsonify(success=False, error="Invalid user_id format"), 400)
+
+    cache = get_guild_cache()
+    guild = cache.get(guild_id)
+    if not guild:
+        return None, (jsonify(success=False, error="Server not found"), 404)
+
+    perm_info = check_user_guild_permissions(None, guild, user_id, allow_api_fetch=False)
+    if perm_info is None:
+        return None, (jsonify(success=False, error="Forbidden: Insufficient permissions"), 403)
+
+    return guild, None
+
+
+@api_bp.route("/moderation/blacklist/<int:guild_id>", methods=["GET"])
+@require_service_auth
+def get_blacklist(guild_id: int):
+    guild, error = _require_guild_and_perm_for_blacklist(guild_id)
+    if error:
+        return error
+
+    pool = api_db.get_pool()
+    if pool is None:
+        return jsonify(success=False, error="Service temporarily unavailable"), 503
+
+    try:
+        data = api_db.run_coro(svc_get_blacklist(pool, guild_id), timeout=5.0)
+    except Exception:
+        logger.exception("Blacklist fetch failed for guild %s", guild_id)
+        return jsonify(success=False, error="Failed to load blacklist"), 500
+
+    return jsonify(success=True, blacklist=data), 200
+
+
+@api_bp.route("/moderation/blacklist/<int:guild_id>/status", methods=["POST"])
+@require_service_auth
+def post_blacklist_status(guild_id: int):
+    guild, error = _require_guild_and_perm_for_blacklist(guild_id)
+    if error:
+        return error
+
+    payload = request.get_json(silent=True) or {}
+    status = payload.get("status")
+    try:
+        status_int = 1 if int(status) == 1 else 0
+    except Exception:
+        return jsonify(success=False, error="Invalid status"), 400
+
+    pool = api_db.get_pool()
+    if pool is None:
+        return jsonify(success=False, error="Service temporarily unavailable"), 503
+
+    try:
+        saved = api_db.run_coro(svc_set_blacklist_status(pool, guild_id, status_int), timeout=5.0)
+    except Exception:
+        logger.exception("Blacklist status update failed for guild %s", guild_id)
+        return jsonify(success=False, error="Failed to update status"), 500
+
+    return jsonify(success=True, status=int(saved)), 200
+
+
+@api_bp.route("/moderation/blacklist/<int:guild_id>/words", methods=["GET"])
+@require_service_auth
+def get_blacklist_words(guild_id: int):
+    guild, error = _require_guild_and_perm_for_blacklist(guild_id)
+    if error:
+        return error
+
+    pool = api_db.get_pool()
+    if pool is None:
+        return jsonify(success=False, error="Service temporarily unavailable"), 503
+
+    try:
+        data = api_db.run_coro(svc_get_blacklist(pool, guild_id), timeout=5.0)
+    except Exception:
+        logger.exception("Blacklist fetch failed for guild %s", guild_id)
+        return jsonify(success=False, error="Failed to load blacklist"), 500
+
+    return jsonify(success=True, words=list(data.get("words") or [])), 200
+
+
+@api_bp.route("/moderation/blacklist/<int:guild_id>/words", methods=["POST"])
+@require_service_auth
+def post_blacklist_words(guild_id: int):
+    guild, error = _require_guild_and_perm_for_blacklist(guild_id)
+    if error:
+        return error
+
+    payload = request.get_json(silent=True) or {}
+    words = payload.get("words")
+    if not isinstance(words, list):
+        return jsonify(success=False, error="Invalid words format"), 400
+
+    pool = api_db.get_pool()
+    if pool is None:
+        return jsonify(success=False, error="Service temporarily unavailable"), 503
+
+    try:
+        inserted = api_db.run_coro(svc_add_blacklist_words(pool, guild_id, words), timeout=8.0)
+    except Exception:
+        logger.exception("Blacklist add words failed for guild %s", guild_id)
+        return jsonify(success=False, error="Failed to add words"), 500
+
+    return jsonify(success=True, inserted=int(inserted)), 200
+
+
+@api_bp.route("/moderation/blacklist/<int:guild_id>/words", methods=["DELETE"])
+@require_service_auth
+def delete_blacklist_words(guild_id: int):
+    guild, error = _require_guild_and_perm_for_blacklist(guild_id)
+    if error:
+        return error
+
+    payload = request.get_json(silent=True) or {}
+    words = payload.get("words")
+    if not isinstance(words, list):
+        return jsonify(success=False, error="Invalid words format"), 400
+
+    pool = api_db.get_pool()
+    if pool is None:
+        return jsonify(success=False, error="Service temporarily unavailable"), 503
+
+    try:
+        deleted = api_db.run_coro(svc_remove_blacklist_words(pool, guild_id, words), timeout=8.0)
+    except Exception:
+        logger.exception("Blacklist remove words failed for guild %s", guild_id)
+        return jsonify(success=False, error="Failed to remove words"), 500
+
+    return jsonify(success=True, deleted=int(deleted)), 200
 
 
 # ---------------------------------------------
