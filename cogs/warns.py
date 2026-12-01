@@ -1302,32 +1302,12 @@ class AutomodConfigView(discord.ui.LayoutView):
                     rows = [str(w or "") for (w,) in (await cursor.fetchall() or [])]
 
             if not rows:
-                return await interaction.response.send_message(
-                    "<:Astra_x:1141303954555289600> Keine Wörter hinterlegt.",
-                    ephemeral=True,
-                )
+                # Zeige einen leeren Browser mit Rückkehr-Button
+                await self._render_words_browser(interaction, [], 0)
+                return
 
-            # Chunking auf 1900 Zeichen pro Nachricht
-            header = f"Insgesamt {len(rows)} Wörter:\n\n"
-            content = "\n".join(f"• {w}" for w in rows)
-            chunks = []
-            cur = ""
-            for line in content.splitlines(True):
-                if len(header) + len(cur) + len(line) > 1900:
-                    chunks.append(header + cur)
-                    cur = ""
-                cur += line
-            if cur:
-                chunks.append(header + cur)
-
-            # Erste Antwort
-            await interaction.response.send_message(chunks[0], ephemeral=True)
-            # Rest als Followups
-            for more in chunks[1:10]:  # Sicherheitslimit auf 10 Nachrichten
-                try:
-                    await interaction.followup.send(more, ephemeral=True)
-                except discord.HTTPException:
-                    break
+            # Zeige Wörter in einem Seiten-Browser innerhalb desselben Containers
+            await self._render_words_browser(interaction, rows, 0)
 
         add_words_btn.callback = add_words_cb
         remove_words_btn.callback = remove_words_cb
@@ -1344,6 +1324,116 @@ class AutomodConfigView(discord.ui.LayoutView):
         await self._load_data()
         self._build()
         await interaction.response.edit_message(view=self)
+
+    # =========================================================
+    # BLACKLIST-WÖRTER – SEITENANSICHT IM KONFIG-CONTAINER
+    # =========================================================
+
+    async def _render_words_browser(self, interaction: discord.Interaction, words: list[str], page: int = 0):
+        """Ersetzt den aktuellen Config-Container temporär durch eine paginierte Liste
+        der Blacklist-Wörter. Mit Navigation (Zurück, ◀️, ▶️), um wieder zum
+        ursprünglichen Container zu gelangen.
+        """
+        # State zwischenspeichern
+        self._words_browser_state = {
+            "words": list(words or []),
+            "page": max(0, int(page or 0))
+        }
+
+        PAGE_SIZE = 30
+
+        def get_total_pages() -> int:
+            return max(1, (len(self._words_browser_state["words"]) + PAGE_SIZE - 1) // PAGE_SIZE)
+
+        def slice_page(p: int) -> list[str]:
+            start = p * PAGE_SIZE
+            end = start + PAGE_SIZE
+            return self._words_browser_state["words"][start:end]
+
+        # View neu aufbauen
+        self.clear_items()
+
+        container = discord.ui.Container(
+            accent_color=get_current_colour().value
+        )
+
+        total = len(self._words_browser_state["words"])
+        total_pages = get_total_pages()
+        cur_page = max(0, min(self._words_browser_state["page"], total_pages - 1))
+        self._words_browser_state["page"] = cur_page
+
+        title = "# 📜 Blacklist – Wörter anzeigen"
+        subtitle = f"Insgesamt {total} Wörter | Seite {cur_page + 1}/{total_pages}\n"
+
+        # Header
+        container.add_item(discord.ui.TextDisplay(f"{title}\n\n{subtitle}"))
+        container.add_item(discord.ui.Separator())
+
+        # Seite rendern
+        page_words = slice_page(cur_page)
+        if page_words:
+            lines = "\n".join(f"• {discord.utils.escape_markdown(w)}" for w in page_words)
+        else:
+            lines = "<:Astra_x:1141303954555289600> Keine Wörter hinterlegt."
+
+        container.add_item(discord.ui.TextDisplay(lines))
+        container.add_item(discord.ui.Separator())
+
+        # Navigation
+        back_btn = discord.ui.Button(
+            label="Zurück zur Konfiguration",
+            emoji="↩️",
+            style=discord.ButtonStyle.secondary,
+            custom_id="automod_words_back"
+        )
+
+        prev_btn = discord.ui.Button(
+            label="Zurück",
+            emoji="◀️",
+            style=discord.ButtonStyle.secondary,
+            disabled=(cur_page <= 0),
+            custom_id="automod_words_prev"
+        )
+
+        next_btn = discord.ui.Button(
+            label="Weiter",
+            emoji="▶️",
+            style=discord.ButtonStyle.secondary,
+            disabled=(cur_page >= total_pages - 1),
+            custom_id="automod_words_next"
+        )
+
+        page_indicator = discord.ui.Button(
+            label=f"Seite {cur_page + 1}/{total_pages}",
+            style=discord.ButtonStyle.secondary,
+            disabled=True
+        )
+
+        async def back_cb(inter: discord.Interaction):
+            # Ursprünglichen Container wiederherstellen
+            await self.refresh_view(inter)
+
+        async def prev_cb(inter: discord.Interaction):
+            self._words_browser_state["page"] = max(0, self._words_browser_state["page"] - 1)
+            await self._render_words_browser(inter, self._words_browser_state["words"], self._words_browser_state["page"])
+
+        async def next_cb(inter: discord.Interaction):
+            self._words_browser_state["page"] = min(get_total_pages() - 1, self._words_browser_state["page"] + 1)
+            await self._render_words_browser(inter, self._words_browser_state["words"], self._words_browser_state["page"])
+
+        back_btn.callback = back_cb
+        prev_btn.callback = prev_cb
+        next_btn.callback = next_cb
+
+        container.add_item(discord.ui.ActionRow(back_btn, prev_btn, page_indicator, next_btn))
+
+        self.add_item(container)
+
+        # Aktuelle Nachricht bearbeiten
+        try:
+            await interaction.response.edit_message(view=self)
+        except discord.InteractionResponded:
+            await interaction.edit_original_response(view=self)
 
 
 @app_commands.guild_only()
