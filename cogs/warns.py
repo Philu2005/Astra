@@ -1331,8 +1331,8 @@ class AutomodConfigView(discord.ui.LayoutView):
 
     async def _render_words_browser(self, interaction: discord.Interaction, words: list[str], page: int = 0):
         """Ersetzt den aktuellen Config-Container temporär durch eine paginierte Liste
-        der Blacklist-Wörter. Mit Navigation (Zurück, ◀️, ▶️), um wieder zum
-        ursprünglichen Container zu gelangen.
+        der Blacklist-Wörter – optisch an den Haupt-Container angelehnt.
+        Navigation: Zurück, ◀️, ▶️. Rückkehr zum ursprünglichen Container jederzeit möglich.
         """
         # State zwischenspeichern
         self._words_browser_state = {
@@ -1362,17 +1362,33 @@ class AutomodConfigView(discord.ui.LayoutView):
         cur_page = max(0, min(self._words_browser_state["page"], total_pages - 1))
         self._words_browser_state["page"] = cur_page
 
-        title = "# 📜 Blacklist – Wörter anzeigen"
-        subtitle = f"Insgesamt {total} Wörter | Seite {cur_page + 1}/{total_pages}\n"
+        # Status-Emoji/Texte wie im Hauptcontainer
+        blacklist_enabled = getattr(self, "blacklist_status", 0) == 1
+        status_emoji = (
+            "<:Astra_accept:1141303821176422460>" if blacklist_enabled else "<:Astra_x:1141303954555289600>"
+        )
+        status_text = "Aktiv" if blacklist_enabled else "Deaktiviert"
 
-        # Header
-        container.add_item(discord.ui.TextDisplay(f"{title}\n\n{subtitle}"))
+        # Header (gleiche Stilistik wie Hauptansicht)
+        header = (
+            "# Automod Konfiguration – Blacklist\n\n"
+            "## Wörter anzeigen\n\n"
+            f"{status_emoji} Status: **{status_text}**\n\n"
+            f"<:Astra_punkt:1141303896745201696> Insgesamt **{total}** Wörter\n"
+            f"<:Astra_punkt:1141303896745201696> Seite **{cur_page + 1}/{total_pages}**\n\n"
+            "<:Astra_light_on:1141303864134467675> Benutze die Navigation unten, um zu blättern."
+        )
+
+        container.add_item(discord.ui.TextDisplay(header))
         container.add_item(discord.ui.Separator())
 
         # Seite rendern
         page_words = slice_page(cur_page)
         if page_words:
-            lines = "\n".join(f"• {discord.utils.escape_markdown(w)}" for w in page_words)
+            # Bullets an die im Container bereits genutzten Emojis anlehnen
+            lines = "\n".join(
+                f"<:Astra_punkt:1141303896745201696> {discord.utils.escape_markdown(w)}" for w in page_words
+            )
         else:
             lines = "<:Astra_x:1141303954555289600> Keine Wörter hinterlegt."
 
@@ -1382,7 +1398,8 @@ class AutomodConfigView(discord.ui.LayoutView):
         # Navigation
         back_btn = discord.ui.Button(
             label="Zurück zur Konfiguration",
-            emoji="↩️",
+            # Pfeil bleibt als Navigationssymbol bestehen, Inhalt nutzt Astra-Emojis
+            emoji="◀️",
             style=discord.ButtonStyle.secondary,
             custom_id="automod_words_back"
         )
