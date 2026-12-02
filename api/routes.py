@@ -32,6 +32,24 @@ from api.moderation_services import (
     add_blacklist_words as svc_add_blacklist_words,
     remove_blacklist_words as svc_remove_blacklist_words,
 )
+from api.role_services import (
+    load_autorole_config as svc_load_autorole,
+    save_autorole_config as svc_save_autorole,
+)
+from api.reactionrole_services import (
+    fetch_rr_panels as svc_rr_list,
+    fetch_rr_panel_detail as svc_rr_detail,
+    insert_rr_panel as svc_rr_insert,
+    delete_rr_panel as svc_rr_delete,
+)
+from api.personalization_services import (
+    load_personalization as svc_load_pers,
+    save_nickname as svc_save_name,
+    save_avatar_path as svc_save_avatar,
+    save_banner_path as svc_save_banner,
+    reset_personalization as svc_reset_pers,
+)
+from api.upload_utils import safe_save_guild_image, safe_delete_file, MAX_IMAGE_BYTES, ALLOWED_IMG_TYPES
 # duplicate import removed; kept single import from utils.bot_bridge above
 
 logger = logging.getLogger("astra.api.routes")
@@ -1405,6 +1423,445 @@ def delete_blacklist_words(guild_id: int):
 
 
 # ---------------------------------------------
+# Autorole (Join Roles & Bot Roles)
+# ---------------------------------------------
+
+
+@api_bp.route("/guilds/<int:guild_id>/autorole", methods=["GET"])
+@require_service_auth
+def get_autorole(guild_id: int):
+    # Service-/Daten-Bereitschaft
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+
+    raw_user_id = request.args.get("user_id") or request.headers.get("X-User-ID")
+    if not raw_user_id:
+        return jsonify(success=False, error="Missing required parameter: user_id"), 400
+    user_id = validate_user_id(raw_user_id)
+    if user_id is None:
+        return jsonify(success=False, error="Invalid user_id format"), 400
+
+    cache = get_guild_cache()
+    guild = cache.get(guild_id)
+    if not guild:
+        return jsonify(success=False, error="Server not found"), 404
+
+    perm_info = check_user_guild_permissions(None, guild, user_id, allow_api_fetch=False)
+    if perm_info is None:
+        return jsonify(success=False, error="Forbidden: Insufficient permissions"), 403
+
+    pool = api_db.get_pool()
+    if pool is None:
+        return jsonify(success=False, error="Service temporarily unavailable"), 503
+
+    try:
+        cfg = api_db.run_coro(svc_load_autorole(pool, guild_id), timeout=5.0)
+    except Exception:
+        logger.exception("Failed to load autorole config for guild %s", guild_id)
+        return jsonify(success=False, error="Failed to load autorole config"), 500
+
+    # Angereichert mit Rollennamen (falls vorhanden)
+    def role_name(role_id: int | None) -> str | None:
+        if not role_id:
+            return None
+        try:
+            r = getattr(guild, "get_role", lambda _id: None)(int(role_id))
+            return getattr(r, "name", None)
+        except Exception:
+            return None
+
+    return jsonify(
+        success=True,
+        join_role={
+            "enabled": bool(cfg.get("join_enabled")),
+            "role_id": str(cfg.get("join_role_id")) if cfg.get("join_role_id") else None,
+            "role_name": role_name(cfg.get("join_role_id")),
+        },
+        bot_role={
+            "enabled": bool(cfg.get("bot_enabled")),
+            "role_id": str(cfg.get("bot_role_id")) if cfg.get("bot_role_id") else None,
+            "role_name": role_name(cfg.get("bot_role_id")),
+        },
+    ), 200
+
+
+@api_bp.route("/guilds/<int:guild_id>/autorole", methods=["PUT"])
+@require_service_auth
+def put_autorole(guild_id: int):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+
+    payload = request.get_json(silent=True) or {}
+
+    raw_user_id = request.args.get("user_id") or request.headers.get("X-User-ID")
+    if not raw_user_id:
+        return jsonify(success=False, error="Missing required parameter: user_id"), 400
+    user_id = validate_user_id(raw_user_id)
+    if user_id is None:
+        return jsonify(success=False, error="Invalid user_id format"), 400
+
+    cache = get_guild_cache()
+    guild = cache.get(guild_id)
+    if not guild:
+        return jsonify(success=False, error="Server not found"), 404
+
+    perm_info = check_user_guild_permissions(None, guild, user_id, allow_api_fetch=False)
+    if perm_info is None:
+        return jsonify(success=False, error="Forbidden: Insufficient permissions"), 403
+
+    # Eingaben parsen/validieren
+    def _as_bool(value):
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, str)):
+            s = str(value).strip().lower()
+            if s in ("1", "true", "yes", "on"): return True
+            if s in ("0", "false", "no", "off"): return False
+        return None
+
+    join_enabled = _as_bool(payload.get("join_enabled"))
+    bot_enabled = _as_bool(payload.get("bot_enabled"))
+
+    def _as_id(v):
+        if v is None:
+            return None
+        try:
+            i = int(str(v).strip())
+            return i if i > 0 else None
+        except Exception:
+            return None
+
+    join_role_id = _as_id(payload.get("join_role_id"))
+    bot_role_id = _as_id(payload.get("bot_role_id"))
+
+    # Rollen validieren, falls gesetzt
+    def _validate_role(role_id: int) -> tuple[bool, str | None]:
+        role = getattr(guild, "get_role", lambda _id: None)(role_id)
+        if role is None:
+            return False, "role_not_found"
+        try:
+            if getattr(role, "is_default", lambda: False)():
+                return False, "invalid_role"
+        except Exception:
+            # Fallback: Name prüfen
+            if getattr(role, "name", "@everyone") == "@everyone":
+                return False, "invalid_role"
+
+        # Hierarchie mit Bot prüfen, falls Bot verfügbar
+        bot = get_bot_instance()
+        if bot is not None:
+            g = getattr(bot, "get_guild", lambda _id: None)(guild_id)
+            if g and getattr(g, "me", None) and getattr(g.me, "top_role", None):
+                try:
+                    if role >= g.me.top_role:
+                        return False, "role_not_manageable"
+                except Exception:
+                    # Vergleich nicht möglich – konservativ fehlschlagen
+                    return False, "role_not_manageable"
+        # Wenn kein Bot verfügbar ist, akzeptieren wir die ID, DB wird geschrieben –
+        # tatsächliche Vergabe erfolgt ohnehin erst bei Join und kann dort fehlschlagen.
+        return True, None
+
+    for _, rid in (("join_role_id", join_role_id), ("bot_role_id", bot_role_id)):
+        if rid is not None:
+            ok, code = _validate_role(rid)
+            if not ok:
+                if code == "role_not_found":
+                    return jsonify(success=False, code="role_not_found", error="Rolle existiert nicht auf diesem Server."), 400
+                if code == "role_not_manageable":
+                    return jsonify(success=False, code="invalid_role", error="Die ausgewählte Rolle kann nicht verwaltet werden."), 400
+                return jsonify(success=False, code="invalid_role", error="Ungültige Rolle."), 400
+
+    pool = api_db.get_pool()
+    if pool is None:
+        return jsonify(success=False, error="Service temporarily unavailable"), 503
+
+    try:
+        saved = api_db.run_coro(
+            svc_save_autorole(
+                pool,
+                guild_id,
+                join_enabled=join_enabled,
+                join_role_id=join_role_id,
+                bot_enabled=bot_enabled,
+                bot_role_id=bot_role_id,
+            ),
+            timeout=5.0,
+        )
+    except Exception:
+        logger.exception("Failed to save autorole config for guild %s", guild_id)
+        return jsonify(success=False, error="Failed to save autorole config"), 500
+
+    # Antwort analog GET mit Rollennamen
+    def role_name(role_id: int | None) -> str | None:
+        if not role_id:
+            return None
+        try:
+            r = getattr(guild, "get_role", lambda _id: None)(int(role_id))
+            return getattr(r, "name", None)
+        except Exception:
+            return None
+
+    return jsonify(
+        success=True,
+        join_role={
+            "enabled": bool(saved.get("join_enabled")),
+            "role_id": str(saved.get("join_role_id")) if saved.get("join_role_id") else None,
+            "role_name": role_name(saved.get("join_role_id")),
+        },
+        bot_role={
+            "enabled": bool(saved.get("bot_enabled")),
+            "role_id": str(saved.get("bot_role_id")) if saved.get("bot_role_id") else None,
+            "role_name": role_name(saved.get("bot_role_id")),
+        },
+    ), 200
+
+
+# ---------------------------------------------
+# Reaction Roles: Listen, Details, Erstellen, Löschen
+# ---------------------------------------------
+
+
+def _require_guild_and_perm_basic(guild_id: int):
+    if not is_bot_ready():
+        return None, (jsonify(success=False, error="Service not ready"), 503)
+
+    raw_user_id = request.args.get("user_id") or request.headers.get("X-User-ID")
+    if not raw_user_id:
+        return None, (jsonify(success=False, error="Missing required parameter: user_id"), 400)
+    user_id = validate_user_id(raw_user_id)
+    if user_id is None:
+        return None, (jsonify(success=False, error="Invalid user_id format"), 400)
+
+    cache = get_guild_cache()
+    guild = cache.get(guild_id)
+    if not guild:
+        return None, (jsonify(success=False, error="Server not found"), 404)
+
+    perm_info = check_user_guild_permissions(None, guild, user_id, allow_api_fetch=False)
+    if perm_info is None:
+        return None, (jsonify(success=False, error="Forbidden: Insufficient permissions"), 403)
+    return guild, None
+
+
+@api_bp.route("/guilds/<int:guild_id>/reactionroles", methods=["GET"])
+@require_service_auth
+def list_reactionroles(guild_id: int):
+    guild, error = _require_guild_and_perm_basic(guild_id)
+    if error:
+        return error
+
+    pool = api_db.get_pool()
+    if pool is None:
+        return jsonify(success=False, error="Service temporarily unavailable"), 503
+
+    try:
+        items = api_db.run_coro(svc_rr_list(pool, guild_id), timeout=6.0)
+    except Exception:
+        logger.exception("Failed to list reaction roles for guild %s", guild_id)
+        return jsonify(success=False, error="Failed to load reaction roles"), 500
+
+    return jsonify(success=True, panels=items), 200
+
+
+@api_bp.route("/guilds/<int:guild_id>/reactionroles/<int:message_id>", methods=["GET"])
+@require_service_auth
+def get_reactionrole_detail(guild_id: int, message_id: int):
+    guild, error = _require_guild_and_perm_basic(guild_id)
+    if error:
+        return error
+
+    pool = api_db.get_pool()
+    if pool is None:
+        return jsonify(success=False, error="Service temporarily unavailable"), 503
+
+    try:
+        detail = api_db.run_coro(svc_rr_detail(pool, guild_id, message_id), timeout=6.0)
+    except Exception:
+        logger.exception("Failed to fetch reaction role detail for guild %s", guild_id)
+        return jsonify(success=False, error="Failed to load reaction role"), 500
+
+    if not detail:
+        return jsonify(success=False, error="Panel not found"), 404
+
+    return jsonify(success=True, panel=detail), 200
+
+
+@api_bp.route("/guilds/<int:guild_id>/reactionroles", methods=["POST"])
+@require_service_auth
+def create_reactionrole(guild_id: int):
+    guild, error = _require_guild_and_perm_basic(guild_id)
+    if error:
+        return error
+
+    payload = request.get_json(silent=True) or {}
+    channel_id = validate_user_id(payload.get("channel_id"))
+    style = (payload.get("style") or "").strip().lower()
+    embed_title = (payload.get("embed_title") or "").strip()
+    embed_description = (payload.get("embed_description") or None)
+    entries = payload.get("entries")
+
+    if not channel_id or not isinstance(style, str) or style not in ("buttons", "select"):
+        return jsonify(success=False, error="Invalid input"), 400
+    if not embed_title:
+        return jsonify(success=False, error="embed_title required"), 400
+    if not isinstance(entries, list) or not entries:
+        return jsonify(success=False, error="entries required"), 400
+
+    # Channel/Guild Zugehörigkeit prüfen (best effort)
+    bot = get_bot_instance()
+    if bot is None:
+        return jsonify(success=False, error="Service not ready"), 503
+    b_guild = bot.get_guild(guild_id)
+    if b_guild is None:
+        return jsonify(success=False, error="Server not found"), 404
+    channel = bot.get_channel(int(channel_id))
+    if channel is None or getattr(channel, "guild", None) is None or channel.guild.id != guild_id:
+        return jsonify(success=False, error="Channel does not belong to the guild"), 400
+
+    # Entries validieren (Rollen existieren, nicht @everyone, optional: Label/Emoji)
+    role_payload = []
+    for e in entries:
+        if not isinstance(e, dict):
+            return jsonify(success=False, error="Invalid entry format"), 400
+        rid = validate_user_id(e.get("role_id"))
+        label = (e.get("label") or "").strip()
+        emoji = (e.get("emoji") or None)
+        if not rid or not label:
+            return jsonify(success=False, error="Invalid role entry"), 400
+        role = b_guild.get_role(int(rid))
+        if role is None:
+            return jsonify(success=False, code="role_not_found", error="Rolle existiert nicht auf diesem Server."), 400
+        try:
+            if role.is_default():
+                return jsonify(success=False, code="invalid_role", error="@everyone ist nicht erlaubt."), 400
+        except Exception:
+            if getattr(role, "name", "@everyone") == "@everyone":
+                return jsonify(success=False, code="invalid_role", error="@everyone ist nicht erlaubt."), 400
+
+        # Hierarchie-Check (Bot muss Rolle managen können)
+        if getattr(b_guild, "me", None) and getattr(b_guild.me, "top_role", None):
+            try:
+                if role >= b_guild.me.top_role:
+                    return jsonify(success=False, code="invalid_role", error="Die ausgewählte Rolle kann nicht verwaltet werden."), 400
+            except Exception:
+                return jsonify(success=False, code="invalid_role", error="Die ausgewählte Rolle kann nicht verwaltet werden."), 400
+
+        role_payload.append({"role_id": int(rid), "label": label, "emoji": emoji})
+
+    # Veröffentlichung im Bot-Loop
+    def _publish_coro():
+        async def _run():
+            rr_cog = bot.get_cog("ReactionRole")
+            if rr_cog is None:
+                raise RuntimeError("ReactionRole cog not available")
+            embed = discord.Embed(title=embed_title, description=embed_description or discord.Embed.Empty)
+            view = await rr_cog.setup_persistent_view(role_payload, style) if asyncio.iscoroutinefunction(rr_cog.setup_persistent_view) else rr_cog.setup_persistent_view(role_payload, style)
+            msg = await channel.send(embed=embed, view=view)
+            try:
+                bot.add_view(view, message_id=msg.id)
+            except Exception:
+                pass
+            return msg.id
+        return _run()
+
+    try:
+        message_id = submit_bot_task(_publish_coro(), timeout=10.0)
+    except FuturesTimeoutError:
+        return jsonify(success=False, error="Bot operation timeout"), 504
+    except Exception as e:
+        logger.exception("Failed to publish reaction role panel: %s", e)
+        return jsonify(success=False, error="Failed to publish panel"), 500
+
+    # In DB eintragen
+    pool = api_db.get_pool()
+    if pool is None:
+        return jsonify(success=False, error="Service temporarily unavailable"), 503
+    try:
+        api_db.run_coro(
+            svc_rr_insert(
+                pool,
+                int(message_id),
+                guild_id,
+                int(channel_id),
+                style,
+                embed_title,
+                embed_description,
+                role_payload,
+            ),
+            timeout=8.0,
+        )
+    except Exception:
+        logger.exception("Failed to insert rr panel into DB; trying to delete discord message")
+        # Cleanup: versuche, die Nachricht zu löschen
+        def _delete_msg_coro():
+            async def _run():
+                try:
+                    m = await channel.fetch_message(int(message_id))
+                    await m.delete()
+                except Exception:
+                    pass
+            return _run()
+        try:
+            submit_bot_task(_delete_msg_coro(), timeout=6.0)
+        except Exception:
+            pass
+        return jsonify(success=False, error="Failed to save panel"), 500
+
+    return jsonify(success=True, message_id=str(message_id)), 200
+
+
+@api_bp.route("/guilds/<int:guild_id>/reactionroles/<int:message_id>", methods=["DELETE"])
+@require_service_auth
+def delete_reactionrole(guild_id: int, message_id: int):
+    guild, error = _require_guild_and_perm_basic(guild_id)
+    if error:
+        return error
+
+    bot = get_bot_instance()
+    # Versuche, die Nachricht zu löschen (best effort)
+    if bot is not None:
+        ch = None
+        try:
+            pool = api_db.get_pool()
+            if pool is not None:
+                detail = api_db.run_coro(svc_rr_detail(pool, guild_id, message_id), timeout=5.0)
+                if detail:
+                    ch = bot.get_channel(int(detail.get("channel_id")))
+        except Exception:
+            ch = None
+
+        if ch is not None:
+            def _delete_msg():
+                async def _run():
+                    try:
+                        m = await ch.fetch_message(int(message_id))
+                        await m.delete()
+                    except Exception:
+                        pass
+                return _run()
+            try:
+                submit_bot_task(_delete_msg(), timeout=6.0)
+            except Exception:
+                pass
+
+    pool = api_db.get_pool()
+    if pool is None:
+        return jsonify(success=False, error="Service temporarily unavailable"), 503
+    try:
+        deleted = api_db.run_coro(svc_rr_delete(pool, guild_id, message_id), timeout=6.0)
+    except Exception:
+        logger.exception("Failed to delete rr panel from DB")
+        return jsonify(success=False, error="Failed to delete panel"), 500
+
+    if deleted <= 0:
+        return jsonify(success=False, error="Panel not found"), 404
+    return jsonify(success=True, deleted=int(deleted)), 200
+
+
+# ---------------------------------------------
 # Ticketsystem: Konfiguration, Panels, Status, Log
 # ---------------------------------------------
 
@@ -2496,5 +2953,310 @@ def delete_modlog(guild_id: int):
         api_db.run_coro(svc_set_modlog(pool, guild_id, None), timeout=5.0)
     except Exception:
         return jsonify(success=False, error="Failed to delete modlog config"), 500
+
+    return jsonify(success=True), 200
+
+
+# ---------------------------------------------
+# Guild Personalization (Nickname, Avatar, Banner)
+# ---------------------------------------------
+
+
+async def _apply_guild_nickname_async(guild_id: int, nickname: str | None) -> dict:
+    """Wendet den Nickname für den Bot in der angegebenen Guild an.
+    Gibt {applied: bool, error: str|None} zurück.
+    """
+    bot = get_bot_instance()
+    if bot is None:
+        return {"applied": False, "error": "Bot not available"}
+    guild = bot.get_guild(guild_id)
+    if guild is None:
+        try:
+            guild = await bot.fetch_guild(guild_id)
+        except Exception:
+            return {"applied": False, "error": "Guild not found"}
+    try:
+        me = guild.me or await guild.fetch_member(bot.user.id)
+    except Exception:
+        return {"applied": False, "error": "Bot member not found"}
+
+    # Berechtigungen prüfen: Manage Nicknames
+    perms = getattr(me.guild_permissions, "manage_nicknames", None)
+    try:
+        await me.edit(nick=nickname)
+        return {"applied": True, "error": None}
+    except discord.Forbidden:
+        return {"applied": False, "error": "Missing permissions to change nickname"}
+    except discord.HTTPException as e:
+        return {"applied": False, "error": f"HTTP error: {e.status}"}
+    except Exception:
+        return {"applied": False, "error": "Unknown error"}
+
+
+@api_bp.route("/personalization/<int:guild_id>", methods=["GET"])
+@require_service_auth
+def get_personalization(guild_id: int):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+
+    raw_user_id = request.args.get("user_id")
+    user_id = validate_user_id(raw_user_id)
+    if user_id is None:
+        return jsonify(success=False, error="Invalid user_id format"), 400
+
+    cache = get_guild_cache()
+    guild = cache.get(guild_id)
+    if not guild:
+        return jsonify(success=False, error="Server not found"), 404
+
+    if check_user_guild_permissions(None, guild, user_id, allow_api_fetch=False) is None:
+        return jsonify(success=False, error="Forbidden: Insufficient permissions"), 403
+
+    pool = api_db.get_pool()
+    if pool is None:
+        return jsonify(success=False, error="Service temporarily unavailable"), 503
+
+    try:
+        data = api_db.run_coro(svc_load_pers(pool, guild_id), timeout=5.0)
+    except Exception:
+        logger.exception("Failed to load personalization for guild %s", guild_id)
+        return jsonify(success=False, error="Failed to load personalization"), 500
+
+    return jsonify(success=True, personalization={
+        "nickname": data.get("nickname"),
+        "avatar_path": data.get("avatar_path"),
+        "banner_path": data.get("banner_path"),
+    }), 200
+
+
+@api_bp.route("/personalization/<int:guild_id>/name", methods=["PUT"])
+@require_service_auth
+def put_personalization_name(guild_id: int):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+
+    raw_user_id = request.args.get("user_id")
+    user_id = validate_user_id(raw_user_id)
+    if user_id is None:
+        return jsonify(success=False, error="Invalid user_id format"), 400
+
+    cache = get_guild_cache()
+    guild = cache.get(guild_id)
+    if not guild:
+        return jsonify(success=False, error="Server not found"), 404
+
+    if check_user_guild_permissions(None, guild, user_id, allow_api_fetch=False) is None:
+        return jsonify(success=False, error="Forbidden: Insufficient permissions"), 403
+
+    payload = request.get_json(silent=True) or {}
+    nickname = payload.get("nickname")
+    if nickname is not None and not isinstance(nickname, str):
+        return jsonify(success=False, error="Invalid nickname type"), 400
+    if nickname is not None:
+        nickname = nickname.strip()
+        if len(nickname) == 0:
+            nickname = None
+        elif len(nickname) > 32:
+            return jsonify(success=False, error="Nickname too long (max 32)"), 400
+
+    pool = api_db.get_pool()
+    if pool is None:
+        return jsonify(success=False, error="Service temporarily unavailable"), 503
+
+    try:
+        api_db.run_coro(svc_save_name(pool, guild_id, nickname), timeout=5.0)
+    except Exception:
+        logger.exception("Failed to save nickname for guild %s", guild_id)
+        return jsonify(success=False, error="Failed to save"), 500
+
+    # Versuchen, Nickname direkt zu setzen (Best-Effort)
+    try:
+        result = submit_bot_task(_apply_guild_nickname_async(guild_id, nickname), timeout=6.0)
+    except Exception:
+        result = {"applied": False, "error": "Bot not available"}
+
+    return jsonify(success=True, applied=result.get("applied", False), error=result.get("error")), 200
+
+
+def _require_guild_perm_and_pool(guild_id: int):
+    raw_user_id = request.args.get("user_id")
+    user_id = validate_user_id(raw_user_id)
+    if user_id is None:
+        return None, None, (jsonify(success=False, error="Invalid user_id format"), 400)
+    cache = get_guild_cache()
+    guild = cache.get(guild_id)
+    if not guild:
+        return None, None, (jsonify(success=False, error="Server not found"), 404)
+    if check_user_guild_permissions(None, guild, user_id, allow_api_fetch=False) is None:
+        return None, None, (jsonify(success=False, error="Forbidden: Insufficient permissions"), 403)
+    pool = api_db.get_pool()
+    if pool is None:
+        return None, None, (jsonify(success=False, error="Service temporarily unavailable"), 503)
+    return user_id, pool, None
+
+
+@api_bp.route("/personalization/<int:guild_id>/avatar", methods=["POST"])
+@require_service_auth
+def post_personalization_avatar(guild_id: int):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+
+    user_id, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+
+    if "file" not in request.files:
+        return jsonify(success=False, error="No file"), 400
+    file = request.files["file"]
+    try:
+        data = file.read()
+    except Exception:
+        return jsonify(success=False, error="Failed to read file"), 400
+
+    base_dir = current_app.root_path
+    try:
+        abs_path, rel_path = safe_save_guild_image(base_dir, guild_id, "avatar", data)
+    except ValueError as e:
+        return jsonify(success=False, error=str(e)), 400
+    except Exception:
+        logger.exception("Avatar save failed for guild %s", guild_id)
+        return jsonify(success=False, error="Failed to save avatar"), 500
+
+    # Alten Pfad laden, um Datei ggf. zu löschen
+    try:
+        current = api_db.run_coro(svc_load_pers(pool, guild_id), timeout=5.0)
+        old_rel = current.get("avatar_path")
+    except Exception:
+        old_rel = None
+
+    try:
+        api_db.run_coro(svc_save_avatar(pool, guild_id, rel_path), timeout=5.0)
+    except Exception:
+        logger.exception("Failed to update avatar path for guild %s", guild_id)
+        safe_delete_file(base_dir, rel_path)
+        return jsonify(success=False, error="Failed to save avatar path"), 500
+
+    # Alte Datei best-effort löschen
+    if old_rel and old_rel != rel_path:
+        safe_delete_file(base_dir, old_rel)
+
+    return jsonify(success=True, avatar_path=rel_path), 200
+
+
+@api_bp.route("/personalization/<int:guild_id>/banner", methods=["POST"])
+@require_service_auth
+def post_personalization_banner(guild_id: int):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+
+    user_id, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+
+    if "file" not in request.files:
+        return jsonify(success=False, error="No file"), 400
+    file = request.files["file"]
+    try:
+        data = file.read()
+    except Exception:
+        return jsonify(success=False, error="Failed to read file"), 400
+
+    base_dir = current_app.root_path
+    try:
+        abs_path, rel_path = safe_save_guild_image(base_dir, guild_id, "banner", data)
+    except ValueError as e:
+        return jsonify(success=False, error=str(e)), 400
+    except Exception:
+        logger.exception("Banner save failed for guild %s", guild_id)
+        return jsonify(success=False, error="Failed to save banner"), 500
+
+    # Alten Pfad laden und löschen
+    try:
+        current = api_db.run_coro(svc_load_pers(pool, guild_id), timeout=5.0)
+        old_rel = current.get("banner_path")
+    except Exception:
+        old_rel = None
+
+    try:
+        api_db.run_coro(svc_save_banner(pool, guild_id, rel_path), timeout=5.0)
+    except Exception:
+        logger.exception("Failed to update banner path for guild %s", guild_id)
+        safe_delete_file(base_dir, rel_path)
+        return jsonify(success=False, error="Failed to save banner path"), 500
+
+    if old_rel and old_rel != rel_path:
+        safe_delete_file(base_dir, old_rel)
+
+    return jsonify(success=True, banner_path=rel_path), 200
+
+
+@api_bp.route("/personalization/<int:guild_id>/avatar", methods=["DELETE"])
+@require_service_auth
+def delete_personalization_avatar(guild_id: int):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+
+    user_id, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+    base_dir = current_app.root_path
+    try:
+        current = api_db.run_coro(svc_load_pers(pool, guild_id), timeout=5.0)
+        old_rel = current.get("avatar_path")
+        api_db.run_coro(svc_save_avatar(pool, guild_id, None), timeout=5.0)
+    except Exception:
+        logger.exception("Failed to remove avatar for guild %s", guild_id)
+        return jsonify(success=False, error="Failed to remove avatar"), 500
+    safe_delete_file(base_dir, old_rel)
+    return jsonify(success=True), 200
+
+
+@api_bp.route("/personalization/<int:guild_id>/banner", methods=["DELETE"])
+@require_service_auth
+def delete_personalization_banner(guild_id: int):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+
+    user_id, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+    base_dir = current_app.root_path
+    try:
+        current = api_db.run_coro(svc_load_pers(pool, guild_id), timeout=5.0)
+        old_rel = current.get("banner_path")
+        api_db.run_coro(svc_save_banner(pool, guild_id, None), timeout=5.0)
+    except Exception:
+        logger.exception("Failed to remove banner for guild %s", guild_id)
+        return jsonify(success=False, error="Failed to remove banner"), 500
+    safe_delete_file(base_dir, old_rel)
+    return jsonify(success=True), 200
+
+
+@api_bp.route("/personalization/<int:guild_id>/reset", methods=["POST"])
+@require_service_auth
+def post_personalization_reset(guild_id: int):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+
+    user_id, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+
+    base_dir = current_app.root_path
+    try:
+        res = api_db.run_coro(svc_reset_pers(pool, guild_id), timeout=5.0)
+    except Exception:
+        logger.exception("Failed to reset personalization for guild %s", guild_id)
+        return jsonify(success=False, error="Failed to reset"), 500
+
+    # Dateien bereinigen
+    safe_delete_file(base_dir, res.get("old_avatar"))
+    safe_delete_file(base_dir, res.get("old_banner"))
+
+    # Nickname zurücksetzen (best-effort)
+    try:
+        _ = submit_bot_task(_apply_guild_nickname_async(guild_id, None), timeout=6.0)
+    except Exception:
+        pass
 
     return jsonify(success=True), 200

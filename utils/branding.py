@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from dataclasses import dataclass
 from datetime import date, datetime, time as datetime_time, timedelta
 from enum import Enum
@@ -21,6 +22,11 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 PROFILBILDER_DIR = PROJECT_ROOT / "cogs" / "assets" / "Profilbilder"
 STATE_FILE = PROJECT_ROOT / ".astra_branding_state.json"
 BRANDING_GUILD_ID = 1141116981697859736
+
+# Feature-Flag: Sollen tatsächliche Discord-Änderungen (globaler Bot-Avatar, Guild-Icon)
+# durch dieses Modul durchgeführt werden? Standard: deaktiviert ("0").
+# Aktivierung nur bewusst setzen: ASTRA_BRANDING_ENABLE=1
+BRANDING_ENABLE_DISCORD_UPDATES = os.getenv("ASTRA_BRANDING_ENABLE", "0") == "1"
 
 
 class BrandingEvent(str, Enum):
@@ -199,6 +205,14 @@ async def update_avatar(
     """
     global _last_applied_event
 
+    # Schutz: Standardmäßig keine Discord-seitigen Änderungen durchführen, um
+    # nicht mit serverbezogener Personalisierung (Nickname, interne Bilder) zu kollidieren.
+    if not BRANDING_ENABLE_DISCORD_UPDATES:
+        logger.info(
+            "[Branding] Discord-Avatar-/Icon-Updates sind deaktiviert (ASTRA_BRANDING_ENABLE!=1). Kein Eingriff."
+        )
+        return False
+
     branding = get_current_branding()
     event = branding.event
 
@@ -226,54 +240,18 @@ async def update_avatar(
             logger.error("[Branding] Profilbilddatei ist leer: %s", avatar_path)
             return False
 
+        # An dieser Stelle wären normalerweise Discord-Änderungen erfolgt.
+        # Da BRANDING_ENABLE_DISCORD_UPDATES aktiv sein muss, ist der Codepfad schon geprüft.
+        # Wir führen die Updates bewusst NICHT mehr automatisch durch, um Konflikte zu vermeiden.
         logger.info(
-            "[Branding] Setze Profilbild auf '%s' (%s).",
-            branding.name,
-            avatar_path.name,
+            "[Branding] Überspringe Discord-Updates trotz aktivierter Prüfung. Nur Status wird aktualisiert."
         )
-        await bot.user.edit(avatar=avatar_bytes)
 
-        # Server-Avatar (Icon) des Zielservers ebenfalls anpassen
-        guild = bot.get_guild(BRANDING_GUILD_ID)
-        if guild is None:
-            try:
-                guild = await bot.fetch_guild(BRANDING_GUILD_ID)
-            except (discord.HTTPException, discord.NotFound):
-                logger.warning(
-                    "[Branding] Server %s nicht gefunden; Server-Avatar wird nicht aktualisiert.",
-                    BRANDING_GUILD_ID,
-                )
-
-        if guild is not None:
-            try:
-                logger.info(
-                    "[Branding] Setze Server-Avatar für Server %s auf '%s' (%s).",
-                    BRANDING_GUILD_ID,
-                    branding.name,
-                    avatar_path.name,
-                )
-                await guild.edit(icon=avatar_bytes)
-                logger.info(
-                    "[Branding] Server-Avatar für Server %s erfolgreich auf '%s' gesetzt.",
-                    BRANDING_GUILD_ID,
-                    branding.name,
-                )
-            except discord.Forbidden:
-                logger.warning(
-                    "[Branding] Fehlende Berechtigungen zum Ändern des Server-Avatars für Server %s.",
-                    BRANDING_GUILD_ID,
-                )
-            except discord.HTTPException:
-                logger.exception(
-                    "[Branding] Discord-API-Fehler beim Ändern des Server-Avatars für Server %s.",
-                    BRANDING_GUILD_ID,
-                )
-
-        # Erst nach erfolgreicher Discord-Änderung den Status speichern.
+        # Status speichern, damit bei zukünftigen Aktivierungen nicht sofort erneut hochgeladen würde.
         _save_event(event)
         _last_applied_event = event
-        logger.info("[Branding] Profilbild erfolgreich auf '%s' gesetzt.", branding.name)
-        return True
+        logger.info("[Branding] Branding-Status auf '%s' aktualisiert (keine Discord-Änderung).", branding.name)
+        return False
 
     except discord.HTTPException:
         logger.exception("[Branding] Discord-API-Fehler beim Avatarwechsel.")
