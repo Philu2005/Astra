@@ -3352,12 +3352,19 @@ def post_personalization_avatar(guild_id: int):
     if old_rel and old_rel != rel_path:
         safe_delete_file(base_dir, old_rel)
 
-    # Wichtig: Upload/Speichern/Preview dürfen KEIN Discord-Update auslösen.
-    # Apply erfolgt ausschließlich über die explizite Apply-Aktion.
+    # Nach erfolgreichem Upload/Speichern: automatisches Discord-Apply (best-effort)
+    # Speicherung bleibt in jedem Fall erfolgreich; Discord-Fehler werden separat berichtet.
     discord_applied = False
     discord_error: str | None = None
-    if _is_test_no_discord():
-        logger.info("[TEST] Avatar uploaded for guild %s – Discord apply suppressed (test mode)", guild_id)
+    try:
+        result = api_db.run_coro(_apply_guild_avatar_async(guild_id, data), timeout=9.0)
+        if isinstance(result, dict):
+            discord_applied = bool(result.get("applied"))
+            discord_error = result.get("error")
+    except Exception:
+        # Netzwerk-/IPC-Fehler o.ä. nicht als Upload-Fehler behandeln
+        discord_applied = False
+        discord_error = "IPC unavailable"
 
     return (
         jsonify(
@@ -3414,11 +3421,17 @@ def post_personalization_banner(guild_id: int):
     if old_rel and old_rel != rel_path:
         safe_delete_file(base_dir, old_rel)
 
-    # Kein automatisches Discord-Update beim Banner-Upload.
+    # Nach erfolgreichem Upload/Speichern: automatisches Discord-Apply (best-effort)
     discord_applied = False
     discord_error: str | None = None
-    if _is_test_no_discord():
-        logger.info("[TEST] Banner uploaded for guild %s – Discord apply suppressed (test mode)", guild_id)
+    try:
+        result = api_db.run_coro(_apply_guild_banner_async(guild_id, data), timeout=9.0)
+        if isinstance(result, dict):
+            discord_applied = bool(result.get("applied"))
+            discord_error = result.get("error")
+    except Exception:
+        discord_applied = False
+        discord_error = "IPC unavailable"
 
     return jsonify(success=True, banner_path=rel_path, discord_applied=discord_applied, discord_error=discord_error), 200
 
