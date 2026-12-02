@@ -645,7 +645,19 @@ class BotIPC:
         except discord.Forbidden:  # type: ignore
             return web.json_response({"success": True, "applied": False, "error": "Missing permissions"}, status=200)
         except discord.HTTPException as e:  # type: ignore
-            return web.json_response({"success": True, "applied": False, "error": f"HTTP {getattr(e, 'status', 'error')}"}, status=200)
+            # Erweiterte Fehlerdiagnose: Status, Code und Text von Discord zurückgeben und protokollieren
+            status_val = getattr(e, "status", None)
+            code_val = getattr(e, "code", None)
+            text_val = getattr(e, "text", None)
+            logger.warning(
+                "IPC avatar discord error: guild=%s action=%s http_status=%s code=%s text=%s",
+                guild_id, "avatar", status_val, code_val, text_val,
+            )
+            return web.json_response({
+                "success": True,
+                "applied": False,
+                "error": f"Discord error (status={status_val}, code={code_val}): {text_val}"
+            }, status=200)
         except Exception:
             logger.exception("IPC avatar edit failed")
             return web.json_response({"success": True, "applied": False, "error": "Unknown error"}, status=200)
@@ -709,7 +721,19 @@ class BotIPC:
         except discord.Forbidden:  # type: ignore
             return web.json_response({"success": True, "applied": False, "error": "Missing permissions"}, status=200)
         except discord.HTTPException as e:  # type: ignore
-            return web.json_response({"success": True, "applied": False, "error": f"HTTP {getattr(e, 'status', 'error')}"}, status=200)
+            # Erweiterte Fehlerdiagnose: Status, Code und Text von Discord zurückgeben und protokollieren
+            status_val = getattr(e, "status", None)
+            code_val = getattr(e, "code", None)
+            text_val = getattr(e, "text", None)
+            logger.warning(
+                "IPC banner discord error: guild=%s action=%s http_status=%s code=%s text=%s",
+                guild_id, "banner", status_val, code_val, text_val,
+            )
+            return web.json_response({
+                "success": True,
+                "applied": False,
+                "error": f"Discord error (status={status_val}, code={code_val}): {text_val}"
+            }, status=200)
         except Exception:
             logger.exception("IPC banner edit failed")
             return web.json_response({"success": True, "applied": False, "error": "Unknown error"}, status=200)
