@@ -2989,6 +2989,15 @@ async def _apply_guild_avatar_async(guild_id: int, avatar_bytes: bytes | None) -
     if avatar_bytes is not None:
         payload["image_b64"] = base64.b64encode(avatar_bytes).decode("ascii")
         payload["mime"] = "image/png"
+    # Gezieltes Diagnose-Logging vor dem POST (ohne Base64-Inhalte)
+    try:
+        img_len = len(payload.get("image_b64", "") or "")
+    except Exception:
+        img_len = 0
+    logger.info(
+        "IPC avatar send: keys=%s guild_id_type=%s action=%s image_b64_len=%s mime=%s",
+        [k for k in payload.keys() if k != "image_b64"], type(payload.get("guild_id")).__name__, payload.get("action"), img_len, payload.get("mime"),
+    )
     status, data = _ipc_request("/ipc/profile/avatar", payload, timeout=8.0)
     if status == 200 and isinstance(data, dict):
         return {"applied": bool(data.get("applied")), "error": data.get("error")}
@@ -3028,6 +3037,15 @@ async def _apply_guild_banner_async(guild_id: int, banner_bytes: bytes | None) -
     if banner_bytes is not None:
         payload["image_b64"] = base64.b64encode(banner_bytes).decode("ascii")
         payload["mime"] = "image/png"
+    # Gezieltes Diagnose-Logging vor dem POST (ohne Base64-Inhalte)
+    try:
+        img_len = len(payload.get("image_b64", "") or "")
+    except Exception:
+        img_len = 0
+    logger.info(
+        "IPC banner send: keys=%s guild_id_type=%s action=%s image_b64_len=%s mime=%s",
+        [k for k in payload.keys() if k != "image_b64"], type(payload.get("guild_id")).__name__, payload.get("action"), img_len, payload.get("mime"),
+    )
     status, data = _ipc_request("/ipc/profile/banner", payload, timeout=8.0)
     if status == 200 and isinstance(data, dict):
         return {"applied": bool(data.get("applied")), "error": data.get("error")}

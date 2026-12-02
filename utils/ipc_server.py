@@ -39,7 +39,18 @@ class BotIPC:
     async def _json(self, request: web.Request) -> dict:
         try:
             return await request.json()
-        except Exception:
+        except Exception as e:
+            # Gezielte Laufzeitdiagnose: Parsingfehler inkl. Typ & Message loggen (ohne Payloadinhalte)
+            try:
+                ctype = getattr(request, "content_type", None)
+            except Exception:
+                ctype = None
+            logger.warning(
+                "IPC JSON parse failed: content_type=%s err_type=%s err=%s",
+                ctype,
+                type(e).__name__,
+                str(e),
+            )
             return {}
 
     async def _handle_publish(self, request: web.Request) -> web.Response:
@@ -574,6 +585,28 @@ class BotIPC:
         if not self._auth(request):
             return web.json_response({"success": False, "code": "unauthorized"}, status=401)
         data = await self._json(request)
+        # Diagnose: direkt nach dem JSON-Parsing protokollieren (ohne Base64-Inhalte)
+        try:
+            img_len = len(data.get("image_b64", "") or "") if isinstance(data, dict) else 0
+        except Exception:
+            img_len = 0
+        try:
+            ctype = request.content_type
+        except Exception:
+            ctype = None
+        try:
+            gid_val = data.get("guild_id") if isinstance(data, dict) else None
+            gid_type = type(gid_val).__name__ if gid_val is not None else None
+            action_val = (data.get("action") if isinstance(data, dict) else None)
+            keys_list = list(data.keys()) if isinstance(data, dict) else []
+        except Exception:
+            gid_type = None
+            action_val = None
+            keys_list = []
+        logger.info(
+            "IPC avatar recv: content_type=%s keys=%s guild_id_type=%s action=%s image_b64_len=%s",
+            ctype, [k for k in keys_list if k != "image_b64"], gid_type, action_val, img_len,
+        )
         try:
             guild_id = int(data.get("guild_id"))
             action = (data.get("action") or "").strip().lower()
@@ -617,6 +650,28 @@ class BotIPC:
         if not self._auth(request):
             return web.json_response({"success": False, "code": "unauthorized"}, status=401)
         data = await self._json(request)
+        # Diagnose: direkt nach dem JSON-Parsing protokollieren (ohne Base64-Inhalte)
+        try:
+            img_len = len(data.get("image_b64", "") or "") if isinstance(data, dict) else 0
+        except Exception:
+            img_len = 0
+        try:
+            ctype = request.content_type
+        except Exception:
+            ctype = None
+        try:
+            gid_val = data.get("guild_id") if isinstance(data, dict) else None
+            gid_type = type(gid_val).__name__ if gid_val is not None else None
+            action_val = (data.get("action") if isinstance(data, dict) else None)
+            keys_list = list(data.keys()) if isinstance(data, dict) else []
+        except Exception:
+            gid_type = None
+            action_val = None
+            keys_list = []
+        logger.info(
+            "IPC banner recv: content_type=%s keys=%s guild_id_type=%s action=%s image_b64_len=%s",
+            ctype, [k for k in keys_list if k != "image_b64"], gid_type, action_val, img_len,
+        )
         try:
             guild_id = int(data.get("guild_id"))
             action = (data.get("action") or "").strip().lower()
