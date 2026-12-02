@@ -2993,6 +2993,82 @@ async def _apply_guild_nickname_async(guild_id: int, nickname: str | None) -> di
         return {"applied": False, "error": "Unknown error"}
 
 
+async def _apply_guild_avatar_async(guild_id: int, avatar_bytes: bytes) -> dict:
+    """Setzt den serverbezogenen Avatar des Bot‑Members für die angegebene Guild.
+
+    Gibt {applied: bool, error: str|None} zurück.
+    Vornahme ausschließlich am eigenen Member-Objekt innerhalb der Ziel-Guild.
+    """
+    bot = get_bot_instance()
+    if bot is None or getattr(bot, "user", None) is None:
+        return {"applied": False, "error": "Bot not available"}
+
+    # Guild referenzieren
+    guild = bot.get_guild(guild_id)
+    if guild is None:
+        try:
+            guild = await bot.fetch_guild(guild_id)
+        except Exception:
+            return {"applied": False, "error": "Guild not found"}
+
+    # Eigenen Member holen
+    try:
+        me = guild.me or await guild.fetch_member(bot.user.id)
+    except Exception:
+        return {"applied": False, "error": "Bot member not found"}
+
+    # Änderung am Guild-spezifischen Profil des Bots durchführen
+    try:
+        # Einige discord.py Versionen unterstützen 'avatar' ggf. nicht -> TypeError abfangen
+        await me.edit(avatar=avatar_bytes)
+        return {"applied": True, "error": None}
+    except TypeError:
+        # avatar-Argument nicht unterstützt -> Version zu alt
+        return {"applied": False, "error": "Unsupported discord.py version for member avatar"}
+    except discord.Forbidden:
+        return {"applied": False, "error": "Missing permissions to change guild avatar"}
+    except discord.HTTPException as e:
+        # 400 kann auf ungültiges Bild hindeuten
+        return {"applied": False, "error": f"HTTP error: {getattr(e, 'status', 'unknown')}"}
+    except Exception:
+        return {"applied": False, "error": "Unknown error"}
+
+
+async def _apply_guild_banner_async(guild_id: int, banner_bytes: bytes | None) -> dict:
+    """Setzt oder entfernt (bei None) das serverbezogene Banner des Bot‑Members für die Guild.
+
+    Gibt {applied: bool, error: str|None} zurück.
+    """
+    bot = get_bot_instance()
+    if bot is None or getattr(bot, "user", None) is None:
+        return {"applied": False, "error": "Bot not available"}
+
+    guild = bot.get_guild(guild_id)
+    if guild is None:
+        try:
+            guild = await bot.fetch_guild(guild_id)
+        except Exception:
+            return {"applied": False, "error": "Guild not found"}
+
+    try:
+        me = guild.me or await guild.fetch_member(bot.user.id)
+    except Exception:
+        return {"applied": False, "error": "Bot member not found"}
+
+    try:
+        # discord.py >= 2.7 unterstützt banner=<bytes|None>
+        await me.edit(banner=banner_bytes)
+        return {"applied": True, "error": None}
+    except TypeError:
+        return {"applied": False, "error": "Unsupported discord.py version for member banner"}
+    except discord.Forbidden:
+        return {"applied": False, "error": "Missing permissions to change guild banner"}
+    except discord.HTTPException as e:
+        return {"applied": False, "error": f"HTTP error: {getattr(e, 'status', 'unknown')}"}
+    except Exception:
+        return {"applied": False, "error": "Unknown error"}
+
+
 @api_bp.route("/personalization/<int:guild_id>", methods=["GET"])
 @require_service_auth
 def get_personalization(guild_id: int):
@@ -3075,7 +3151,11 @@ def put_personalization_name(guild_id: int):
     except Exception:
         result = {"applied": False, "error": "Bot not available"}
 
-    return jsonify(success=True, applied=result.get("applied", False), error=result.get("error")), 200
+    # Für Konsistenz zu Avatar-Upload auch discord_* Felder zurückgeben
+    discord_applied = bool(result.get("applied", False))
+    discord_error = result.get("error")
+
+    return jsonify(success=True, applied=discord_applied, error=discord_error, discord_applied=discord_applied, discord_error=discord_error), 200
 
 
 def _require_guild_perm_and_pool(guild_id: int):
@@ -3140,7 +3220,27 @@ def post_personalization_avatar(guild_id: int):
     if old_rel and old_rel != rel_path:
         safe_delete_file(base_dir, old_rel)
 
-    return jsonify(success=True, avatar_path=rel_path), 200
+    # Discord: serverbezogenen Avatar wirklich setzen (best-effort, kein globaler Avatar!)
+    discord_applied = False
+    discord_error: str | None = None
+    try:
+        result = submit_bot_task(_apply_guild_avatar_async(guild_id, data), timeout=8.0)
+        if isinstance(result, dict):
+            discord_applied = bool(result.get("applied"))
+            discord_error = result.get("error")
+    except Exception as e:
+        discord_applied = False
+        discord_error = "Bot not available or task failed"
+
+    return (
+        jsonify(
+            success=True,
+            avatar_path=rel_path,
+            discord_applied=discord_applied,
+            discord_error=discord_error,
+        ),
+        200,
+    )
 
 
 @api_bp.route("/personalization/<int:guild_id>/banner", methods=["POST"])
@@ -3187,7 +3287,19 @@ def post_personalization_banner(guild_id: int):
     if old_rel and old_rel != rel_path:
         safe_delete_file(base_dir, old_rel)
 
-    return jsonify(success=True, banner_path=rel_path), 200
+    # Discord: serverbezogenes Banner setzen (wenn von discord.py unterstützt)
+    discord_applied = False
+    discord_error: str | None = None
+    try:
+        result = submit_bot_task(_apply_guild_banner_async(guild_id, data), timeout=8.0)
+        if isinstance(result, dict):
+            discord_applied = bool(result.get("applied"))
+            discord_error = result.get("error")
+    except Exception:
+        discord_applied = False
+        discord_error = "Bot not available or task failed"
+
+    return jsonify(success=True, banner_path=rel_path, discord_applied=discord_applied, discord_error=discord_error), 200
 
 
 @api_bp.route("/personalization/<int:guild_id>/avatar", methods=["DELETE"])
@@ -3229,7 +3341,20 @@ def delete_personalization_banner(guild_id: int):
         logger.exception("Failed to remove banner for guild %s", guild_id)
         return jsonify(success=False, error="Failed to remove banner"), 500
     safe_delete_file(base_dir, old_rel)
-    return jsonify(success=True), 200
+
+    # Best-effort: Banner auf Discord entfernen (banner=None)
+    discord_applied = False
+    discord_error: str | None = None
+    try:
+        result = submit_bot_task(_apply_guild_banner_async(guild_id, None), timeout=8.0)
+        if isinstance(result, dict):
+            discord_applied = bool(result.get("applied"))
+            discord_error = result.get("error")
+    except Exception:
+        discord_applied = False
+        discord_error = "Bot not available or task failed"
+
+    return jsonify(success=True, discord_applied=discord_applied, discord_error=discord_error), 200
 
 
 @api_bp.route("/personalization/<int:guild_id>/reset", methods=["POST"])
