@@ -2992,11 +2992,32 @@ async def _apply_guild_avatar_async(guild_id: int, avatar_bytes: bytes | None) -
     status, data = _ipc_request("/ipc/profile/avatar", payload, timeout=8.0)
     if status == 200 and isinstance(data, dict):
         return {"applied": bool(data.get("applied")), "error": data.get("error")}
-    err = data.get("code") if isinstance(data, dict) else "ipc_error"
-    if err == "timeout":
+    # Fehler detailliert auswerten und protokollieren
+    code = data.get("code") if isinstance(data, dict) else None
+    msg = data.get("error") if isinstance(data, dict) else None
+    # Logging mit allen verfügbaren Details
+    logger.warning(
+        "IPC avatar apply failed: guild=%s status=%s code=%s error=%s",
+        guild_id, status, code, msg,
+    )
+    # Konkrete Fehlerabbildung
+    if status == 504 or code == "timeout":
         return {"applied": False, "error": "IPC timeout"}
-    if err == "unauthorized":
+    if status == 401 or code == "unauthorized":
         return {"applied": False, "error": "IPC unauthorized"}
+    if status == 400:
+        detail = msg or code or "invalid request"
+        return {"applied": False, "error": f"Bad request: {detail}"}
+    if status == 404:
+        detail = msg or code or "not found"
+        return {"applied": False, "error": f"Not found: {detail}"}
+    if status == 503:
+        detail = msg or code or "service unavailable"
+        return {"applied": False, "error": f"Service unavailable: {detail}"}
+    if status >= 500:
+        detail = msg or code or "internal error"
+        return {"applied": False, "error": f"IPC error {status}: {detail}"}
+    # Fallback (auch 502/Netzfehler aus _ipc_request)
     return {"applied": False, "error": "IPC unavailable"}
 
 
@@ -3010,11 +3031,29 @@ async def _apply_guild_banner_async(guild_id: int, banner_bytes: bytes | None) -
     status, data = _ipc_request("/ipc/profile/banner", payload, timeout=8.0)
     if status == 200 and isinstance(data, dict):
         return {"applied": bool(data.get("applied")), "error": data.get("error")}
-    err = data.get("code") if isinstance(data, dict) else "ipc_error"
-    if err == "timeout":
+    # Fehler detailliert auswerten und protokollieren
+    code = data.get("code") if isinstance(data, dict) else None
+    msg = data.get("error") if isinstance(data, dict) else None
+    logger.warning(
+        "IPC banner apply failed: guild=%s status=%s code=%s error=%s",
+        guild_id, status, code, msg,
+    )
+    if status == 504 or code == "timeout":
         return {"applied": False, "error": "IPC timeout"}
-    if err == "unauthorized":
+    if status == 401 or code == "unauthorized":
         return {"applied": False, "error": "IPC unauthorized"}
+    if status == 400:
+        detail = msg or code or "invalid request"
+        return {"applied": False, "error": f"Bad request: {detail}"}
+    if status == 404:
+        detail = msg or code or "not found"
+        return {"applied": False, "error": f"Not found: {detail}"}
+    if status == 503:
+        detail = msg or code or "service unavailable"
+        return {"applied": False, "error": f"Service unavailable: {detail}"}
+    if status >= 500:
+        detail = msg or code or "internal error"
+        return {"applied": False, "error": f"IPC error {status}: {detail}"}
     return {"applied": False, "error": "IPC unavailable"}
 
 
