@@ -292,7 +292,11 @@ class BotIPC:
             return web.json_response({"success": False, "code": "delete_failed"}, status=500)
 
     async def start(self):
-        app = web.Application()
+        # Erhöhe gezielt das Upload-Limit für eingehende Requests, damit
+        # base64-kodierte Bilddaten (Avatar/Banner) trotz JSON-Overhead
+        # akzeptiert werden. Bildvalidierung bleibt weiterhin bei 8 MiB.
+        # 12 MiB = 12 * 1024 * 1024 Bytes
+        app = web.Application(client_max_size=12 * 1024 * 1024)
         app.add_routes([
             web.post("/ipc/panel/publish", self._handle_publish),
             web.post("/ipc/panel/update", self._handle_update),
