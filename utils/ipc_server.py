@@ -11,6 +11,7 @@ This module intentionally has no imports from the API process.
 from __future__ import annotations
 
 import asyncio
+import os
 import json
 import logging
 import os
@@ -636,6 +637,15 @@ class BotIPC:
         else:
             img_bytes = None
 
+        # Testmodus: Discord-Requests vollständig unterdrücken
+        try:
+            test_flag = str(os.getenv("ASTRA_TEST_NO_DISCORD", "")).strip().lower() in {"1", "true", "yes", "on"}
+        except Exception:
+            test_flag = False
+        if test_flag:
+            logger.info("[TEST] Suppress Discord member avatar edit for guild %s (test mode)", guild_id)
+            return web.json_response({"success": True, "applied": False, "error": "Testmodus: Discord-Update unterdrückt"}, status=200)
+
         try:
             await me.edit(avatar=img_bytes)
             return web.json_response({"success": True, "applied": True, "error": None}, status=200)
@@ -712,6 +722,15 @@ class BotIPC:
             banner_bytes = raw
         else:
             banner_bytes = None
+
+        # Testmodus: Discord-Requests vollständig unterdrücken
+        try:
+            test_flag = str(os.getenv("ASTRA_TEST_NO_DISCORD", "")).strip().lower() in {"1", "true", "yes", "on"}
+        except Exception:
+            test_flag = False
+        if test_flag:
+            logger.info("[TEST] Suppress Discord member banner edit for guild %s (test mode)", guild_id)
+            return web.json_response({"success": True, "applied": False, "error": "Testmodus: Discord-Update unterdrückt"}, status=200)
 
         try:
             await me.edit(banner=banner_bytes)

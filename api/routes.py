@@ -99,6 +99,17 @@ def _detect_image_mime(data: bytes | None) -> str | None:
         return None
 
 
+def _is_test_no_discord() -> bool:
+    """Prüft, ob Testmodus aktiv ist, der alle Discord‑Requests unterdrückt.
+    Gesteuert per Env-Var ASTRA_TEST_NO_DISCORD in API-Prozess.
+    """
+    try:
+        val = os.getenv("ASTRA_TEST_NO_DISCORD", "").strip().lower()
+        return val in {"1", "true", "yes", "on"}
+    except Exception:
+        return False
+
+
 def _validate_member_payload(member: dict) -> bool:
     if not isinstance(member, dict):
         return False
@@ -3003,6 +3014,10 @@ async def _apply_guild_nickname_async(guild_id: int, nickname: str | None) -> di
 
 async def _apply_guild_avatar_async(guild_id: int, avatar_bytes: bytes | None) -> dict:
     """Delegiert das Setzen/Zurücksetzen des Guild-Avatars via IPC."""
+    # Testmodus: Discord-Aufrufe vollständig unterdrücken
+    if _is_test_no_discord():
+        logger.info("[TEST] Skip Discord avatar update for guild %s (test mode active)", guild_id)
+        return {"applied": False, "error": "Testmodus: Discord-Update unterdrückt"}
     action = "reset" if (avatar_bytes is None) else "set"
     payload = {"guild_id": int(guild_id), "action": action}
     if avatar_bytes is not None:
@@ -3021,7 +3036,15 @@ async def _apply_guild_avatar_async(guild_id: int, avatar_bytes: bytes | None) -
     )
     status, data = _ipc_request("/ipc/profile/avatar", payload, timeout=8.0)
     if status == 200 and isinstance(data, dict):
-        return {"applied": bool(data.get("applied")), "error": data.get("error")}
+        # Rate-Limit sauber erkennen und freundliche Meldung liefern
+        applied = bool(data.get("applied"))
+        err_msg = data.get("error")
+        if not applied and isinstance(err_msg, str):
+            low = err_msg.lower()
+            # Typischer Discord-Text: "you are changing your avatar too fast"
+            if "avatar" in low and "too fast" in low:
+                return {"applied": False, "error": "Discord Rate Limit: Avatar-Änderung vorübergehend blockiert. Bitte später erneut anwenden."}
+        return {"applied": applied, "error": err_msg}
     # Fehler detailliert auswerten und protokollieren
     code = data.get("code") if isinstance(data, dict) else None
     msg = data.get("error") if isinstance(data, dict) else None
@@ -3036,6 +3059,9 @@ async def _apply_guild_avatar_async(guild_id: int, avatar_bytes: bytes | None) -
     if status == 401 or code == "unauthorized":
         return {"applied": False, "error": "IPC unauthorized"}
     if status == 400:
+        # Bei 400 kann es sich um Discord-Formfehler inkl. Rate-Limit handeln
+        if isinstance(msg, str) and "too fast" in msg.lower() and "avatar" in (msg.lower()):
+            return {"applied": False, "error": "Discord Rate Limit: Avatar-Änderung vorübergehend blockiert. Bitte später erneut anwenden."}
         detail = msg or code or "invalid request"
         return {"applied": False, "error": f"Bad request: {detail}"}
     if status == 404:
@@ -3053,6 +3079,9 @@ async def _apply_guild_avatar_async(guild_id: int, avatar_bytes: bytes | None) -
 
 async def _apply_guild_banner_async(guild_id: int, banner_bytes: bytes | None) -> dict:
     """Delegiert das Setzen/Zurücksetzen des Guild-Banners via IPC."""
+    if _is_test_no_discord():
+        logger.info("[TEST] Skip Discord banner update for guild %s (test mode active)", guild_id)
+        return {"applied": False, "error": "Testmodus: Discord-Update unterdrückt"}
     action = "reset" if (banner_bytes is None) else "set"
     payload = {"guild_id": int(guild_id), "action": action}
     if banner_bytes is not None:
@@ -3323,17 +3352,12 @@ def post_personalization_avatar(guild_id: int):
     if old_rel and old_rel != rel_path:
         safe_delete_file(base_dir, old_rel)
 
-    # Discord: serverbezogenen Avatar wirklich setzen (best-effort, kein globaler Avatar!)
+    # Wichtig: Upload/Speichern/Preview dürfen KEIN Discord-Update auslösen.
+    # Apply erfolgt ausschließlich über die explizite Apply-Aktion.
     discord_applied = False
     discord_error: str | None = None
-    try:
-        result = api_db.run_coro(_apply_guild_avatar_async(guild_id, data), timeout=9.0)
-        if isinstance(result, dict):
-            discord_applied = bool(result.get("applied"))
-            discord_error = result.get("error")
-    except Exception as e:
-        discord_applied = False
-        discord_error = "IPC unavailable"
+    if _is_test_no_discord():
+        logger.info("[TEST] Avatar uploaded for guild %s – Discord apply suppressed (test mode)", guild_id)
 
     return (
         jsonify(
@@ -3390,17 +3414,11 @@ def post_personalization_banner(guild_id: int):
     if old_rel and old_rel != rel_path:
         safe_delete_file(base_dir, old_rel)
 
-    # Discord: serverbezogenes Banner setzen (wenn von discord.py unterstützt)
+    # Kein automatisches Discord-Update beim Banner-Upload.
     discord_applied = False
     discord_error: str | None = None
-    try:
-        result = api_db.run_coro(_apply_guild_banner_async(guild_id, data), timeout=9.0)
-        if isinstance(result, dict):
-            discord_applied = bool(result.get("applied"))
-            discord_error = result.get("error")
-    except Exception:
-        discord_applied = False
-        discord_error = "IPC unavailable"
+    if _is_test_no_discord():
+        logger.info("[TEST] Banner uploaded for guild %s – Discord apply suppressed (test mode)", guild_id)
 
     return jsonify(success=True, banner_path=rel_path, discord_applied=discord_applied, discord_error=discord_error), 200
 
