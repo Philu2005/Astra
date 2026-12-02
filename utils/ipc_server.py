@@ -16,6 +16,8 @@ import logging
 import os
 from typing import Any, Optional
 import discord
+import base64
+from typing import Tuple
 
 from aiohttp import web
 
@@ -291,6 +293,10 @@ class BotIPC:
             web.post("/ipc/resources/channels", self._handle_channels),
             web.post("/ipc/resources/categories", self._handle_categories),
             web.post("/ipc/resources/members/lookup", self._handle_members_lookup),
+            # Neue Profil-Endpunkte (Guild-spezifisch für den Bot)
+            web.post("/ipc/profile/nickname", self._handle_profile_nickname),
+            web.post("/ipc/profile/avatar", self._handle_profile_avatar),
+            web.post("/ipc/profile/banner", self._handle_profile_banner),
         ])
         self._runner = web.AppRunner(app)
         await self._runner.setup()
@@ -483,3 +489,168 @@ class BotIPC:
         except Exception:
             logger.exception("IPC members lookup handler error")
             return web.json_response({"success": False, "code": "lookup_failed"}, status=500)
+
+    # =============================
+    #   Guild-spezifisches Profil
+    # =============================
+
+    def _validate_image_b64(self, image_b64: str, mime: str | None) -> Tuple[bool, bytes | None, str | None]:
+        """Validiert und dekodiert base64-kodierte Bilddaten.
+        Rückgabe: (ok, bytes|None, error|None)
+        Zulässige Typen: image/png, image/jpeg, image/webp, image/gif
+        Max. Größe: 8 MiB
+        """
+        if not isinstance(image_b64, str) or len(image_b64) == 0:
+            return False, None, "invalid_image"
+        try:
+            raw = base64.b64decode(image_b64, validate=True)
+        except Exception:
+            return False, None, "invalid_base64"
+        max_bytes = 8 * 1024 * 1024  # 8 MiB
+        if len(raw) == 0 or len(raw) > max_bytes:
+            return False, None, "image_too_large"
+        if mime:
+            mime = mime.lower().strip()
+            allowed = {"image/png", "image/jpeg", "image/webp", "image/gif"}
+            if mime not in allowed:
+                return False, None, "unsupported_type"
+        return True, raw, None
+
+    async def _get_guild_and_me(self, guild_id: int) -> Tuple[discord.Guild | None, discord.Member | None, str | None]:
+        g = self.bot.get_guild(guild_id)
+        if g is None:
+            # Bot kann Guild evtl. nicht fetchen, also Fehler signalisieren
+            return None, None, "guild_not_found"
+        try:
+            me = g.me or await g.fetch_member(self.bot.user.id)  # type: ignore
+        except Exception:
+            return g, None, "bot_member_not_found"
+        return g, me, None
+
+    async def _handle_profile_nickname(self, request: web.Request) -> web.Response:
+        if not self._auth(request):
+            return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+        data = await self._json(request)
+        try:
+            guild_id = int(data.get("guild_id"))
+            action = (data.get("action") or "").strip().lower()
+            nickname = data.get("nickname")
+        except Exception:
+            return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+
+        if not guild_id or action not in {"set", "reset"}:
+            return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+
+        g, me, err = await self._get_guild_and_me(guild_id)
+        if err == "guild_not_found":
+            return web.json_response({"success": False, "applied": False, "error": "Guild not found"}, status=404)
+        if err == "bot_member_not_found" or me is None:
+            return web.json_response({"success": False, "applied": False, "error": "Bot member not found"}, status=503)
+
+        if action == "reset":
+            nickname = None
+        else:
+            if nickname is not None:
+                if not isinstance(nickname, str):
+                    return web.json_response({"success": False, "applied": False, "error": "Invalid nickname"}, status=400)
+                nickname = nickname.strip()
+                if len(nickname) == 0:
+                    nickname = None
+                elif len(nickname) > 32:
+                    return web.json_response({"success": False, "applied": False, "error": "Nickname too long"}, status=400)
+
+        try:
+            await me.edit(nick=nickname)
+            return web.json_response({"success": True, "applied": True, "error": None}, status=200)
+        except discord.Forbidden:  # type: ignore
+            return web.json_response({"success": True, "applied": False, "error": "Missing permissions"}, status=200)
+        except discord.HTTPException as e:  # type: ignore
+            return web.json_response({"success": True, "applied": False, "error": f"HTTP {getattr(e, 'status', 'error')}"}, status=200)
+        except Exception:
+            logger.exception("IPC nickname edit failed")
+            return web.json_response({"success": True, "applied": False, "error": "Unknown error"}, status=200)
+
+    async def _handle_profile_avatar(self, request: web.Request) -> web.Response:
+        if not self._auth(request):
+            return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+        data = await self._json(request)
+        try:
+            guild_id = int(data.get("guild_id"))
+            action = (data.get("action") or "").strip().lower()
+            image_b64 = data.get("image_b64")
+            mime = data.get("mime")
+        except Exception:
+            return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+        if not guild_id or action not in {"set", "reset"}:
+            return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+
+        g, me, err = await self._get_guild_and_me(guild_id)
+        if err == "guild_not_found":
+            return web.json_response({"success": False, "applied": False, "error": "Guild not found"}, status=404)
+        if err == "bot_member_not_found" or me is None:
+            return web.json_response({"success": False, "applied": False, "error": "Bot member not found"}, status=503)
+
+        img_bytes: bytes | None = None
+        if action == "set":
+            ok, raw, img_err = self._validate_image_b64(image_b64, mime)
+            if not ok or raw is None:
+                return web.json_response({"success": False, "applied": False, "error": img_err or "invalid_image"}, status=400)
+            img_bytes = raw
+        else:
+            img_bytes = None
+
+        try:
+            await me.edit(avatar=img_bytes)
+            return web.json_response({"success": True, "applied": True, "error": None}, status=200)
+        except TypeError:
+            # discord.py Version unterstützt avatar ggf. nicht
+            return web.json_response({"success": True, "applied": False, "error": "Unsupported discord.py for member avatar"}, status=200)
+        except discord.Forbidden:  # type: ignore
+            return web.json_response({"success": True, "applied": False, "error": "Missing permissions"}, status=200)
+        except discord.HTTPException as e:  # type: ignore
+            return web.json_response({"success": True, "applied": False, "error": f"HTTP {getattr(e, 'status', 'error')}"}, status=200)
+        except Exception:
+            logger.exception("IPC avatar edit failed")
+            return web.json_response({"success": True, "applied": False, "error": "Unknown error"}, status=200)
+
+    async def _handle_profile_banner(self, request: web.Request) -> web.Response:
+        if not self._auth(request):
+            return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+        data = await self._json(request)
+        try:
+            guild_id = int(data.get("guild_id"))
+            action = (data.get("action") or "").strip().lower()
+            image_b64 = data.get("image_b64")
+            mime = data.get("mime")
+        except Exception:
+            return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+        if not guild_id or action not in {"set", "reset"}:
+            return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+
+        g, me, err = await self._get_guild_and_me(guild_id)
+        if err == "guild_not_found":
+            return web.json_response({"success": False, "applied": False, "error": "Guild not found"}, status=404)
+        if err == "bot_member_not_found" or me is None:
+            return web.json_response({"success": False, "applied": False, "error": "Bot member not found"}, status=503)
+
+        banner_bytes: bytes | None = None
+        if action == "set":
+            ok, raw, img_err = self._validate_image_b64(image_b64, mime)
+            if not ok or raw is None:
+                return web.json_response({"success": False, "applied": False, "error": img_err or "invalid_image"}, status=400)
+            banner_bytes = raw
+        else:
+            banner_bytes = None
+
+        try:
+            await me.edit(banner=banner_bytes)
+            return web.json_response({"success": True, "applied": True, "error": None}, status=200)
+        except TypeError:
+            return web.json_response({"success": True, "applied": False, "error": "Unsupported discord.py for member banner"}, status=200)
+        except discord.Forbidden:  # type: ignore
+            return web.json_response({"success": True, "applied": False, "error": "Missing permissions"}, status=200)
+        except discord.HTTPException as e:  # type: ignore
+            return web.json_response({"success": True, "applied": False, "error": f"HTTP {getattr(e, 'status', 'error')}"}, status=200)
+        except Exception:
+            logger.exception("IPC banner edit failed")
+            return web.json_response({"success": True, "applied": False, "error": "Unknown error"}, status=200)

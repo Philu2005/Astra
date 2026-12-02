@@ -4,7 +4,12 @@ from api.app import create_app, run_flask
 
 
 def main():
-    load_dotenv()
+    # .env aus /root/Astra/.env laden, ohne bereits gesetzte ENV zu überschreiben
+    try:
+        load_dotenv(dotenv_path="/root/Astra/.env", override=False)
+    except Exception:
+        # Fallback: lokale .env ohne Override
+        load_dotenv(override=False)
     host = os.getenv("ASTRA_INTERNAL_API_HOST", "127.0.0.1")
     port = int(os.getenv("ASTRA_INTERNAL_API_PORT", "5000"))
     stale_after = float(os.getenv("ASTRA_HEARTBEAT_STALE_AFTER_SECONDS", "90"))

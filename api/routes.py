@@ -18,6 +18,7 @@ from cogs.ticket import api_publish_ticket_panel, api_update_ticket_panel
 from utils.bot_bridge import submit_bot_task, get_bot_instance
 import os
 import requests
+import base64
 from api.moderation_services import (
     fetch_warns as svc_fetch_warns,
     fetch_all_warns as svc_fetch_all_warns,
@@ -50,7 +51,6 @@ from api.personalization_services import (
     reset_personalization as svc_reset_pers,
 )
 from api.upload_utils import safe_save_guild_image, safe_delete_file, MAX_IMAGE_BYTES, ALLOWED_IMG_TYPES
-# duplicate import removed; kept single import from utils.bot_bridge above
 
 logger = logging.getLogger("astra.api.routes")
 
@@ -2963,110 +2963,59 @@ def delete_modlog(guild_id: int):
 
 
 async def _apply_guild_nickname_async(guild_id: int, nickname: str | None) -> dict:
-    """Wendet den Nickname für den Bot in der angegebenen Guild an.
-    Gibt {applied: bool, error: str|None} zurück.
-    """
-    bot = get_bot_instance()
-    if bot is None:
-        return {"applied": False, "error": "Bot not available"}
-    guild = bot.get_guild(guild_id)
-    if guild is None:
-        try:
-            guild = await bot.fetch_guild(guild_id)
-        except Exception:
-            return {"applied": False, "error": "Guild not found"}
-    try:
-        me = guild.me or await guild.fetch_member(bot.user.id)
-    except Exception:
-        return {"applied": False, "error": "Bot member not found"}
-
-    # Berechtigungen prüfen: Manage Nicknames
-    perms = getattr(me.guild_permissions, "manage_nicknames", None)
-    try:
-        await me.edit(nick=nickname)
-        return {"applied": True, "error": None}
-    except discord.Forbidden:
-        return {"applied": False, "error": "Missing permissions to change nickname"}
-    except discord.HTTPException as e:
-        return {"applied": False, "error": f"HTTP error: {e.status}"}
-    except Exception:
-        return {"applied": False, "error": "Unknown error"}
+    """Delegiert die Nickname-Änderung an den Bot-Prozess via IPC."""
+    action = "reset" if nickname is None else "set"
+    status, data = _ipc_request(
+        "/ipc/profile/nickname",
+        {"guild_id": int(guild_id), "action": action, "nickname": nickname},
+        timeout=6.0,
+    )
+    if status == 200 and isinstance(data, dict):
+            # Erwartete Form: {success, applied, error}
+        return {"applied": bool(data.get("applied")), "error": data.get("error")}
+    # Fehlerfälle in generisches Schema gießen
+    err = data.get("code") if isinstance(data, dict) else "ipc_error"
+    if err == "timeout":
+        return {"applied": False, "error": "IPC timeout"}
+    if err == "unauthorized":
+        return {"applied": False, "error": "IPC unauthorized"}
+    return {"applied": False, "error": "IPC unavailable"}
 
 
-async def _apply_guild_avatar_async(guild_id: int, avatar_bytes: bytes) -> dict:
-    """Setzt den serverbezogenen Avatar des Bot‑Members für die angegebene Guild.
-
-    Gibt {applied: bool, error: str|None} zurück.
-    Vornahme ausschließlich am eigenen Member-Objekt innerhalb der Ziel-Guild.
-    """
-    bot = get_bot_instance()
-    if bot is None or getattr(bot, "user", None) is None:
-        return {"applied": False, "error": "Bot not available"}
-
-    # Guild referenzieren
-    guild = bot.get_guild(guild_id)
-    if guild is None:
-        try:
-            guild = await bot.fetch_guild(guild_id)
-        except Exception:
-            return {"applied": False, "error": "Guild not found"}
-
-    # Eigenen Member holen
-    try:
-        me = guild.me or await guild.fetch_member(bot.user.id)
-    except Exception:
-        return {"applied": False, "error": "Bot member not found"}
-
-    # Änderung am Guild-spezifischen Profil des Bots durchführen
-    try:
-        # Einige discord.py Versionen unterstützen 'avatar' ggf. nicht -> TypeError abfangen
-        await me.edit(avatar=avatar_bytes)
-        return {"applied": True, "error": None}
-    except TypeError:
-        # avatar-Argument nicht unterstützt -> Version zu alt
-        return {"applied": False, "error": "Unsupported discord.py version for member avatar"}
-    except discord.Forbidden:
-        return {"applied": False, "error": "Missing permissions to change guild avatar"}
-    except discord.HTTPException as e:
-        # 400 kann auf ungültiges Bild hindeuten
-        return {"applied": False, "error": f"HTTP error: {getattr(e, 'status', 'unknown')}"}
-    except Exception:
-        return {"applied": False, "error": "Unknown error"}
+async def _apply_guild_avatar_async(guild_id: int, avatar_bytes: bytes | None) -> dict:
+    """Delegiert das Setzen/Zurücksetzen des Guild-Avatars via IPC."""
+    action = "reset" if (avatar_bytes is None) else "set"
+    payload = {"guild_id": int(guild_id), "action": action}
+    if avatar_bytes is not None:
+        payload["image_b64"] = base64.b64encode(avatar_bytes).decode("ascii")
+        payload["mime"] = "image/png"
+    status, data = _ipc_request("/ipc/profile/avatar", payload, timeout=8.0)
+    if status == 200 and isinstance(data, dict):
+        return {"applied": bool(data.get("applied")), "error": data.get("error")}
+    err = data.get("code") if isinstance(data, dict) else "ipc_error"
+    if err == "timeout":
+        return {"applied": False, "error": "IPC timeout"}
+    if err == "unauthorized":
+        return {"applied": False, "error": "IPC unauthorized"}
+    return {"applied": False, "error": "IPC unavailable"}
 
 
 async def _apply_guild_banner_async(guild_id: int, banner_bytes: bytes | None) -> dict:
-    """Setzt oder entfernt (bei None) das serverbezogene Banner des Bot‑Members für die Guild.
-
-    Gibt {applied: bool, error: str|None} zurück.
-    """
-    bot = get_bot_instance()
-    if bot is None or getattr(bot, "user", None) is None:
-        return {"applied": False, "error": "Bot not available"}
-
-    guild = bot.get_guild(guild_id)
-    if guild is None:
-        try:
-            guild = await bot.fetch_guild(guild_id)
-        except Exception:
-            return {"applied": False, "error": "Guild not found"}
-
-    try:
-        me = guild.me or await guild.fetch_member(bot.user.id)
-    except Exception:
-        return {"applied": False, "error": "Bot member not found"}
-
-    try:
-        # discord.py >= 2.7 unterstützt banner=<bytes|None>
-        await me.edit(banner=banner_bytes)
-        return {"applied": True, "error": None}
-    except TypeError:
-        return {"applied": False, "error": "Unsupported discord.py version for member banner"}
-    except discord.Forbidden:
-        return {"applied": False, "error": "Missing permissions to change guild banner"}
-    except discord.HTTPException as e:
-        return {"applied": False, "error": f"HTTP error: {getattr(e, 'status', 'unknown')}"}
-    except Exception:
-        return {"applied": False, "error": "Unknown error"}
+    """Delegiert das Setzen/Zurücksetzen des Guild-Banners via IPC."""
+    action = "reset" if (banner_bytes is None) else "set"
+    payload = {"guild_id": int(guild_id), "action": action}
+    if banner_bytes is not None:
+        payload["image_b64"] = base64.b64encode(banner_bytes).decode("ascii")
+        payload["mime"] = "image/png"
+    status, data = _ipc_request("/ipc/profile/banner", payload, timeout=8.0)
+    if status == 200 and isinstance(data, dict):
+        return {"applied": bool(data.get("applied")), "error": data.get("error")}
+    err = data.get("code") if isinstance(data, dict) else "ipc_error"
+    if err == "timeout":
+        return {"applied": False, "error": "IPC timeout"}
+    if err == "unauthorized":
+        return {"applied": False, "error": "IPC unauthorized"}
+    return {"applied": False, "error": "IPC unavailable"}
 
 
 @api_bp.route("/personalization/<int:guild_id>", methods=["GET"])
@@ -3145,11 +3094,11 @@ def put_personalization_name(guild_id: int):
         logger.exception("Failed to save nickname for guild %s", guild_id)
         return jsonify(success=False, error="Failed to save"), 500
 
-    # Versuchen, Nickname direkt zu setzen (Best-Effort)
+    # Nickname via IPC im Bot-Prozess anwenden (Best-Effort)
     try:
-        result = submit_bot_task(_apply_guild_nickname_async(guild_id, nickname), timeout=6.0)
+        result = api_db.run_coro(_apply_guild_nickname_async(guild_id, nickname), timeout=7.0)
     except Exception:
-        result = {"applied": False, "error": "Bot not available"}
+        result = {"applied": False, "error": "IPC unavailable"}
 
     # Für Konsistenz zu Avatar-Upload auch discord_* Felder zurückgeben
     discord_applied = bool(result.get("applied", False))
@@ -3224,13 +3173,13 @@ def post_personalization_avatar(guild_id: int):
     discord_applied = False
     discord_error: str | None = None
     try:
-        result = submit_bot_task(_apply_guild_avatar_async(guild_id, data), timeout=8.0)
+        result = api_db.run_coro(_apply_guild_avatar_async(guild_id, data), timeout=9.0)
         if isinstance(result, dict):
             discord_applied = bool(result.get("applied"))
             discord_error = result.get("error")
     except Exception as e:
         discord_applied = False
-        discord_error = "Bot not available or task failed"
+        discord_error = "IPC unavailable"
 
     return (
         jsonify(
@@ -3291,13 +3240,13 @@ def post_personalization_banner(guild_id: int):
     discord_applied = False
     discord_error: str | None = None
     try:
-        result = submit_bot_task(_apply_guild_banner_async(guild_id, data), timeout=8.0)
+        result = api_db.run_coro(_apply_guild_banner_async(guild_id, data), timeout=9.0)
         if isinstance(result, dict):
             discord_applied = bool(result.get("applied"))
             discord_error = result.get("error")
     except Exception:
         discord_applied = False
-        discord_error = "Bot not available or task failed"
+        discord_error = "IPC unavailable"
 
     return jsonify(success=True, banner_path=rel_path, discord_applied=discord_applied, discord_error=discord_error), 200
 
@@ -3320,7 +3269,18 @@ def delete_personalization_avatar(guild_id: int):
         logger.exception("Failed to remove avatar for guild %s", guild_id)
         return jsonify(success=False, error="Failed to remove avatar"), 500
     safe_delete_file(base_dir, old_rel)
-    return jsonify(success=True), 200
+    # Best-effort: Avatar auf Discord zurücksetzen (avatar=None)
+    discord_applied = False
+    discord_error: str | None = None
+    try:
+        result = api_db.run_coro(_apply_guild_avatar_async(guild_id, None), timeout=8.0)
+        if isinstance(result, dict):
+            discord_applied = bool(result.get("applied"))
+            discord_error = result.get("error")
+    except Exception:
+        discord_applied = False
+        discord_error = "IPC unavailable"
+    return jsonify(success=True, discord_applied=discord_applied, discord_error=discord_error), 200
 
 
 @api_bp.route("/personalization/<int:guild_id>/banner", methods=["DELETE"])
@@ -3346,13 +3306,13 @@ def delete_personalization_banner(guild_id: int):
     discord_applied = False
     discord_error: str | None = None
     try:
-        result = submit_bot_task(_apply_guild_banner_async(guild_id, None), timeout=8.0)
+        result = api_db.run_coro(_apply_guild_banner_async(guild_id, None), timeout=8.0)
         if isinstance(result, dict):
             discord_applied = bool(result.get("applied"))
             discord_error = result.get("error")
     except Exception:
         discord_applied = False
-        discord_error = "Bot not available or task failed"
+        discord_error = "IPC unavailable"
 
     return jsonify(success=True, discord_applied=discord_applied, discord_error=discord_error), 200
 
@@ -3378,10 +3338,19 @@ def post_personalization_reset(guild_id: int):
     safe_delete_file(base_dir, res.get("old_avatar"))
     safe_delete_file(base_dir, res.get("old_banner"))
 
-    # Nickname zurücksetzen (best-effort)
+    # Discord-Reset (jeweils unabhängig): Nickname, Avatar, Banner
+    reset_results = {"nickname": None, "avatar": None, "banner": None}
     try:
-        _ = submit_bot_task(_apply_guild_nickname_async(guild_id, None), timeout=6.0)
+        reset_results["nickname"] = api_db.run_coro(_apply_guild_nickname_async(guild_id, None), timeout=6.0)
     except Exception:
-        pass
+        reset_results["nickname"] = {"applied": False, "error": "IPC unavailable"}
+    try:
+        reset_results["avatar"] = api_db.run_coro(_apply_guild_avatar_async(guild_id, None), timeout=8.0)
+    except Exception:
+        reset_results["avatar"] = {"applied": False, "error": "IPC unavailable"}
+    try:
+        reset_results["banner"] = api_db.run_coro(_apply_guild_banner_async(guild_id, None), timeout=8.0)
+    except Exception:
+        reset_results["banner"] = {"applied": False, "error": "IPC unavailable"}
 
-    return jsonify(success=True), 200
+    return jsonify(success=True, reset_results=reset_results), 200
