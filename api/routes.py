@@ -3163,23 +3163,37 @@ def get_personalization_image(guild_id: int, kind: str):
     if not rel_path or not isinstance(rel_path, str):
         return jsonify(success=False, error="Image not set"), 404
 
-    # Pfad validieren: nur relative Pfade unter data/personalization/<guild_id>/ zulassen
-    norm_rel = rel_path.replace("\\", "/")
+    # Pfad validieren: nur Dateien unterhalb api/data/personalization/<guild_id>/ zulassen.
+    # Akzeptiere ggf. alte/abweichende gespeicherte Relativpfade mit optionalem Präfix "api/" oder führendem "./".
+    base_dir = current_app.root_path
+    norm_rel = rel_path.replace("\\", "/").lstrip("./")
+    if norm_rel.startswith("api/"):
+        norm_rel = norm_rel[4:]
+
     safe_prefix = f"data/personalization/{guild_id}/"
     if norm_rel.startswith("/") or ".." in norm_rel or not norm_rel.startswith(safe_prefix):
         logger.warning("Blocked suspicious image path for guild %s: %s", guild_id, rel_path)
         return jsonify(success=False, error="Invalid image path"), 400
 
-    base_dir = current_app.root_path
+    # Absoluten Pfad bilden und gegen das erlaubte Verzeichnis absichern
     abs_path = os.path.join(base_dir, norm_rel)
-    if not os.path.isfile(abs_path):
+    try:
+        real_abs = os.path.realpath(abs_path)
+        allowed_dir = os.path.realpath(os.path.join(base_dir, "data", "personalization", str(guild_id)))
+        if not real_abs.startswith(allowed_dir + os.sep) and real_abs != allowed_dir:
+            logger.warning("Blocked image realpath outside allowed dir: guild=%s path=%s real=%s allowed=%s", guild_id, rel_path, real_abs, allowed_dir)
+            return jsonify(success=False, error="Invalid image path"), 400
+    except Exception:
+        return jsonify(success=False, error="Invalid image path"), 400
+
+    if not os.path.isfile(real_abs):
         return jsonify(success=False, error="Image file not found"), 404
 
     # MIME bestimmen
-    mime, _ = mimetypes.guess_type(abs_path)
+    mime, _ = mimetypes.guess_type(real_abs)
     if not mime:
         # Fallback via Dateiendung
-        ext = os.path.splitext(abs_path)[1].lower().lstrip(".")
+        ext = os.path.splitext(real_abs)[1].lower().lstrip(".")
         if ext == "jpg":
             ext = "jpeg"
         if ext in {"png", "jpeg", "gif", "webp"}:
@@ -3188,7 +3202,7 @@ def get_personalization_image(guild_id: int, kind: str):
             mime = "application/octet-stream"
 
     try:
-        return send_file(abs_path, mimetype=mime, as_attachment=False, conditional=True)
+        return send_file(real_abs, mimetype=mime, as_attachment=False, conditional=True)
     except Exception:
         logger.exception("Failed to send personalization image for guild %s", guild_id)
         return jsonify(success=False, error="Failed to send image"), 500
