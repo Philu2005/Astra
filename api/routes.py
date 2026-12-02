@@ -6,7 +6,7 @@ from functools import wraps
 from threading import RLock
 from concurrent.futures import TimeoutError as FuturesTimeoutError
 from datetime import datetime, timezone, timedelta
-from flask import Blueprint, jsonify, request, current_app
+from flask import Blueprint, jsonify, request, current_app, send_file
 import discord
 from api.auth import require_service_auth, get_expected_api_key
 from api.db import api_db
@@ -19,6 +19,8 @@ from utils.bot_bridge import submit_bot_task, get_bot_instance
 import os
 import requests
 import base64
+import imghdr
+import mimetypes
 from api.moderation_services import (
     fetch_warns as svc_fetch_warns,
     fetch_all_warns as svc_fetch_all_warns,
@@ -78,6 +80,23 @@ def get_guild_cache() -> dict:
 def get_guild_cache_lock():
     """Kompatibilitäts-Stub: Lock wird intern im Store verwaltet."""
     return None
+
+
+def _detect_image_mime(data: bytes | None) -> str | None:
+    """Ermittelt den MIME-Type eines Bildes aus Bytes.
+    Unterstützt png, jpeg, gif, webp. Gibt None zurück, wenn nicht ermittelbar.
+    """
+    if not data:
+        return None
+    try:
+        kind = imghdr.what(None, h=data)
+        if kind == "jpg":
+            kind = "jpeg"
+        if kind in {"png", "jpeg", "gif", "webp"}:
+            return f"image/{kind}"
+        return None
+    except Exception:
+        return None
 
 
 def _validate_member_payload(member: dict) -> bool:
@@ -2988,7 +3007,9 @@ async def _apply_guild_avatar_async(guild_id: int, avatar_bytes: bytes | None) -
     payload = {"guild_id": int(guild_id), "action": action}
     if avatar_bytes is not None:
         payload["image_b64"] = base64.b64encode(avatar_bytes).decode("ascii")
-        payload["mime"] = "image/png"
+        det_mime = _detect_image_mime(avatar_bytes)
+        if det_mime:
+            payload["mime"] = det_mime
     # Gezieltes Diagnose-Logging vor dem POST (ohne Base64-Inhalte)
     try:
         img_len = len(payload.get("image_b64", "") or "")
@@ -3036,7 +3057,9 @@ async def _apply_guild_banner_async(guild_id: int, banner_bytes: bytes | None) -
     payload = {"guild_id": int(guild_id), "action": action}
     if banner_bytes is not None:
         payload["image_b64"] = base64.b64encode(banner_bytes).decode("ascii")
-        payload["mime"] = "image/png"
+        det_mime = _detect_image_mime(banner_bytes)
+        if det_mime:
+            payload["mime"] = det_mime
     # Gezieltes Diagnose-Logging vor dem POST (ohne Base64-Inhalte)
     try:
         img_len = len(payload.get("image_b64", "") or "")
@@ -3109,6 +3132,66 @@ def get_personalization(guild_id: int):
         "avatar_path": data.get("avatar_path"),
         "banner_path": data.get("banner_path"),
     }), 200
+
+
+@api_bp.route("/personalization/<int:guild_id>/image/<string:kind>", methods=["GET"])
+@require_service_auth
+def get_personalization_image(guild_id: int, kind: str):
+    """Liefert die gespeicherten Personalisierungsbilder (avatar|banner) sicher aus.
+    Erfordert user_id Query-Parameter und Guild-Berechtigung.
+    """
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+
+    # kind validieren
+    if kind not in {"avatar", "banner"}:
+        return jsonify(success=False, error="Invalid kind"), 400
+
+    # AuthZ und Pool
+    user_id, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+
+    # Aktuelle Pfade laden
+    try:
+        data = api_db.run_coro(svc_load_pers(pool, guild_id), timeout=5.0)
+    except Exception:
+        logger.exception("Failed to load personalization for image of guild %s", guild_id)
+        return jsonify(success=False, error="Failed to load personalization"), 500
+
+    rel_path = data.get(f"{kind}_path")
+    if not rel_path or not isinstance(rel_path, str):
+        return jsonify(success=False, error="Image not set"), 404
+
+    # Pfad validieren: nur relative Pfade unter data/personalization/<guild_id>/ zulassen
+    norm_rel = rel_path.replace("\\", "/")
+    safe_prefix = f"data/personalization/{guild_id}/"
+    if norm_rel.startswith("/") or ".." in norm_rel or not norm_rel.startswith(safe_prefix):
+        logger.warning("Blocked suspicious image path for guild %s: %s", guild_id, rel_path)
+        return jsonify(success=False, error="Invalid image path"), 400
+
+    base_dir = current_app.root_path
+    abs_path = os.path.join(base_dir, norm_rel)
+    if not os.path.isfile(abs_path):
+        return jsonify(success=False, error="Image file not found"), 404
+
+    # MIME bestimmen
+    mime, _ = mimetypes.guess_type(abs_path)
+    if not mime:
+        # Fallback via Dateiendung
+        ext = os.path.splitext(abs_path)[1].lower().lstrip(".")
+        if ext == "jpg":
+            ext = "jpeg"
+        if ext in {"png", "jpeg", "gif", "webp"}:
+            mime = f"image/{ext}"
+        else:
+            mime = "application/octet-stream"
+
+    try:
+        return send_file(abs_path, mimetype=mime, as_attachment=False, conditional=True)
+    except Exception:
+        logger.exception("Failed to send personalization image for guild %s", guild_id)
+        return jsonify(success=False, error="Failed to send image"), 500
 
 
 @api_bp.route("/personalization/<int:guild_id>/name", methods=["PUT"])

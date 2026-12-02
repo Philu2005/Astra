@@ -18,6 +18,14 @@ def get_expected_api_key(env_path: str = ENV_FILE_PATH) -> str | None:
     einen Dateifallback über python-dotenv. Gibt None zurück, wenn kein
     gültiger Schlüssel verfügbar ist.
     """
+    # 1) Zuerst Prozess-Umgebung prüfen (direkt gesetzte Env-Variablen)
+    env_key = os.getenv(ENV_API_KEY_NAME)
+    if env_key:
+        env_key_str = str(env_key).strip()
+        if env_key_str:
+            return env_key_str
+
+    # 2) Dann App‑Konfiguration
     if current_app:
         app_key = current_app.config.get(ENV_API_KEY_NAME)
         if app_key:
@@ -25,6 +33,7 @@ def get_expected_api_key(env_path: str = ENV_FILE_PATH) -> str | None:
             if app_key_str:
                 return app_key_str
 
+    # 3) Optional .env‑Datei (Fallback)
     if not os.path.exists(env_path):
         return None
 
