@@ -559,6 +559,102 @@ def get_server_detail(guild_id: int):
     ), 200
 
 
+async def _fetch_guild_stats_30d_async(pool, guild_id: int) -> dict:
+    """
+    Liefert Summen und Tageswerte (letzte 30 Tage) aus analytics_daily_guild
+    für die Keys 'messages' und 'voice_minutes'.
+    """
+    # Wir holen rohe Tageswerte und summieren in Python, um flexibel zu bleiben
+    async with pool.acquire() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                """
+                SELECT date, messages, voice_minutes
+                FROM analytics_daily_guild
+                WHERE guild_id=%s AND date >= CURDATE() - INTERVAL 30 DAY
+                ORDER BY date ASC
+                """,
+                (guild_id,),
+            )
+            rows = await cur.fetchall() or []
+
+    # rows: list of tuples (date, messages, voice_minutes)
+    daily = []
+    total_messages = 0
+    total_voice = 0
+    for r in rows:
+        d, m, v = r[0], int(r[1] or 0), int(r[2] or 0)
+        total_messages += m
+        total_voice += v
+        # ISO-Date ohne Zeit
+        daily.append({
+            "date": getattr(d, 'isoformat', lambda: str(d))(),
+            "messages": m,
+            "voice_minutes": v,
+        })
+
+    return {
+        "messages_30d": int(total_messages),
+        "voice_minutes_30d": int(total_voice),
+        "daily": daily,
+    }
+
+
+@api_bp.route("/servers/<int:guild_id>/stats30d", methods=["GET"])
+@require_service_auth
+def get_server_stats_30d(guild_id: int):
+    """Gibt Mitgliederzahl (aktuell) sowie Nachrichten- und Voice-Minuten der letzten 30 Tage zurück."""
+    # Daten-Snapshot-Status prüfen (analog zu anderen /servers-Endpoints)
+    server_data_ready, error = _get_server_data_state()
+    if not server_data_ready:
+        return jsonify(success=False, error=error), 503
+
+    # user_id aus Query oder Header
+    raw_user_id = request.args.get("user_id") or request.headers.get("X-User-ID")
+    if not raw_user_id:
+        return jsonify(success=False, error="Missing required parameter: user_id"), 400
+    user_id = validate_user_id(raw_user_id)
+    if user_id is None:
+        return jsonify(success=False, error="Invalid user_id format"), 400
+
+    # Guild und Berechtigungen prüfen
+    cache = get_guild_cache()
+    guild = cache.get(guild_id)
+    if not guild:
+        return jsonify(success=False, error="Server not found"), 404
+
+    perm_info = check_user_guild_permissions(None, guild, user_id, allow_api_fetch=False)
+    if perm_info is None:
+        return jsonify(success=False, error="Forbidden: Insufficient permissions"), 403
+
+    # Mitgliederzahl aus Guild-Objekt (member_count ist robust verfügbar)
+    members = None
+    try:
+        members = int(getattr(guild, "member_count", None) or 0)
+    except Exception:
+        members = 0
+
+    # DB-Pool und Abfrage der letzten 30 Tage
+    pool = api_db.get_pool()
+    if pool is None:
+        return jsonify(success=False, error="Service temporarily unavailable"), 503
+
+    try:
+        stats = api_db.run_coro(_fetch_guild_stats_30d_async(pool, guild_id), timeout=6.0)
+    except Exception:
+        logger.exception("Failed to fetch 30d stats for guild %s", guild_id)
+        return jsonify(success=False, error="Failed to load stats"), 500
+
+    return jsonify(
+        success=True,
+        guild_id=str(guild_id),
+        members=members,
+        messages_30d=stats.get("messages_30d", 0),
+        voice_minutes_30d=stats.get("voice_minutes_30d", 0),
+        daily=stats.get("daily", []),
+    ), 200
+
+
 @api_bp.route("/servers/<int:guild_id>/roles", methods=["GET"])
 @require_service_auth
 def get_server_roles(guild_id: int):
@@ -1647,6 +1743,80 @@ def put_autorole(guild_id: int):
             "role_name": role_name(saved.get("bot_role_id")),
         },
     ), 200
+
+
+# ---------------------------------------------
+# Emojis (Server-Emojis + optionale Standard-Emojis)
+# ---------------------------------------------
+
+
+@api_bp.route("/guilds/<int:guild_id>/emojis", methods=["GET"])
+@require_service_auth
+def get_guild_emojis(guild_id: int):
+    """Gibt die Emojis eines Servers zurück. Optional können einige Standard‑Unicode‑Emojis
+    per Query-Parameter `standard=1` mitgeliefert werden.
+
+    Antwortformat:
+    {
+      "success": true,
+      "server_emojis": [ { id, name, animated, url } ],
+      "standard_emojis": [ "😀", "😂", ... ]  // nur wenn standard=1
+    }
+    """
+
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+
+    raw_user_id = request.args.get("user_id") or request.headers.get("X-User-ID")
+    if not raw_user_id:
+        return jsonify(success=False, error="Missing required parameter: user_id"), 400
+    user_id = validate_user_id(raw_user_id)
+    if user_id is None:
+        return jsonify(success=False, error="Invalid user_id format"), 400
+
+    cache = get_guild_cache()
+    guild = cache.get(guild_id)
+    if not guild:
+        return jsonify(success=False, error="Server not found"), 404
+
+    perm_info = check_user_guild_permissions(None, guild, user_id, allow_api_fetch=False)
+    if perm_info is None:
+        return jsonify(success=False, error="Forbidden: Insufficient permissions"), 403
+
+    # Server-Emojis einsammeln
+    server_emojis = []
+    try:
+        for e in getattr(guild, "emojis", []) or []:
+            try:
+                emoji_id = int(getattr(e, "id", 0))
+                animated = bool(getattr(e, "animated", False))
+                ext = "gif" if animated else "png"
+                url = f"https://cdn.discordapp.com/emojis/{emoji_id}.{ext}?v=1"
+                server_emojis.append({
+                    "id": str(emoji_id) if emoji_id else None,
+                    "name": getattr(e, "name", None),
+                    "animated": animated,
+                    "url": url,
+                })
+            except Exception:
+                continue
+    except Exception:
+        server_emojis = []
+
+    # Optionale kleine Standard-Emoji-Liste (ohne externe Abhängigkeiten)
+    include_standard = str(request.args.get("standard", "0")).strip().lower() in ("1", "true", "yes", "on")
+    payload = {
+        "success": True,
+        "server_emojis": server_emojis,
+    }
+    if include_standard:
+        payload["standard_emojis"] = [
+            "😀","😁","😂","🤣","😊","😍","😎","😢","😭","😡",
+            "👍","👎","🙏","👏","🙌","🔥","✨","🎉","✅","❌",
+            "❤️","💙","💚","💛","💜","🖤","🤍","🤎","💖","💯",
+        ]
+
+    return jsonify(payload), 200
 
 
 # ---------------------------------------------
