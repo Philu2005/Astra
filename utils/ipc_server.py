@@ -11,6 +11,7 @@ This module intentionally has no imports from the API process.
 from __future__ import annotations
 
 import asyncio
+from urllib.parse import urlparse
 import os
 import json
 import logging
@@ -199,20 +200,53 @@ class BotIPC:
         except Exception:
             color_val = None
 
+        # URL-Validierung: nur http/https mit Host erlauben
+        def _is_http_url(val) -> bool:
+            try:
+                s = str(val).strip()
+                if not s:
+                    return False
+                p = urlparse(s)
+                return p.scheme in {"http", "https"} and bool(p.netloc)
+            except Exception:
+                return False
+
+        def _norm_url(val):
+            s = str(val).strip() if val is not None else ""
+            return s if _is_http_url(s) else None
+
         embed_kw = {}
         if color_val is not None:
             embed_kw["color"] = color_val
         embed = discord.Embed(title=embed_title, description=embed_description or discord.Embed.Empty, **embed_kw)
-        if embed_thumbnail:
+        # Thumbnail separat prüfen
+        thumb_url = _norm_url(embed_thumbnail)
+        if thumb_url:
             try:
-                embed.set_thumbnail(url=str(embed_thumbnail))
+                embed.set_thumbnail(url=thumb_url)
             except Exception:
-                pass
-        if embed_image:
+                logger.warning("RR create: failed to set thumbnail url after validation: %r", thumb_url)
+        elif embed_thumbnail:
+            # ungültiger Wert wurde geliefert
             try:
-                embed.set_image(url=str(embed_image))
+                prev = str(embed_thumbnail)
             except Exception:
-                pass
+                prev = "<unrepr>"
+            logger.warning("RR create: skip invalid thumbnail URL: %s", prev[:200])
+
+        # Image separat prüfen
+        image_url = _norm_url(embed_image)
+        if image_url:
+            try:
+                embed.set_image(url=image_url)
+            except Exception:
+                logger.warning("RR create: failed to set image url after validation: %r", image_url)
+        elif embed_image:
+            try:
+                prev = str(embed_image)
+            except Exception:
+                prev = "<unrepr>"
+            logger.warning("RR create: skip invalid image URL: %s", prev[:200])
 
         # View erzeugen und Nachricht senden
         try:

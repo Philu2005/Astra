@@ -2056,6 +2056,43 @@ def create_reactionrole(guild_id: int):
             return jsonify(success=False, error="Invalid role entry"), 400
         role_payload.append({"role_id": int(rid), "label": label, "emoji": emoji})
 
+    # Eingehende Bild-URLs sanitisieren (nur http/https mit Host; leere Werte → None)
+    try:
+        from urllib.parse import urlparse as _urlparse
+    except Exception:
+        _urlparse = None
+
+    def _is_http_url(val) -> bool:
+        if _urlparse is None:
+            return False
+        try:
+            s = str(val).strip()
+            if not s:
+                return False
+            p = _urlparse(s)
+            return p.scheme in {"http", "https"} and bool(p.netloc)
+        except Exception:
+            return False
+
+    def _norm_url(val):
+        s = str(val).strip() if val is not None else ""
+        return s if _is_http_url(s) else None
+
+    _img_url = _norm_url(embed_image)
+    if embed_image and not _img_url:
+        try:
+            prev = str(embed_image)
+        except Exception:
+            prev = "<unrepr>"
+        logger.warning("RR create API: skip invalid image URL before IPC: %s", prev[:200])
+    _thumb_url = _norm_url(embed_thumbnail)
+    if embed_thumbnail and not _thumb_url:
+        try:
+            prev = str(embed_thumbnail)
+        except Exception:
+            prev = "<unrepr>"
+        logger.warning("RR create API: skip invalid thumbnail URL before IPC: %s", prev[:200])
+
     # Primär über IPC an den Bot veröffentlichen (prozessübergreifend)
     ipc_payload = {
         "guild_id": str(guild_id),
@@ -2064,8 +2101,8 @@ def create_reactionrole(guild_id: int):
         "embed_title": embed_title,
         "embed_description": embed_description,
         "embed_color": (f"{int(embed_color_raw):06x}" if isinstance(embed_color_raw, int) else (str(embed_color_raw).lower().lstrip('#') if embed_color_raw else None)),
-        "embed_image": embed_image,
-        "embed_thumbnail": embed_thumbnail,
+        "embed_image": _img_url,
+        "embed_thumbnail": _thumb_url,
         "entries": [
             {"role_id": str(it["role_id"] if isinstance(it["role_id"], int) else it["role_id"]), "label": it["label"], "emoji": it["emoji"]}
             for it in role_payload
@@ -2099,16 +2136,17 @@ def create_reactionrole(guild_id: int):
                         if color_val is not None:
                             embed_kw["color"] = color_val
                         embed = discord.Embed(title=embed_title, description=embed_description or discord.Embed.Empty, **embed_kw)
-                        if embed_thumbnail:
+                        # Fallback verwendet dieselbe Sanitization
+                        if _thumb_url:
                             try:
-                                embed.set_thumbnail(url=str(embed_thumbnail))
+                                embed.set_thumbnail(url=_thumb_url)
                             except Exception:
-                                pass
-                        if embed_image:
+                                logger.debug("RR create fallback: failed to set thumbnail after validation: %r", _thumb_url)
+                        if _img_url:
                             try:
-                                embed.set_image(url=str(embed_image))
+                                embed.set_image(url=_img_url)
                             except Exception:
-                                pass
+                                logger.debug("RR create fallback: failed to set image after validation: %r", _img_url)
 
                         # Channel über Bot holen
                         ch = getattr(bot_fb, "get_channel", lambda _id: None)(int(channel_id))
