@@ -1809,51 +1809,51 @@ def get_guild_emojis(guild_id: int):
     # 1) Aus dem Cache lesen
     server_emojis = _serialize_discord_emojis(getattr(guild, "emojis", []) or [])
 
-    # 2) Fallback: On‑Demand aus dem Bot nachladen, wenn leer
+    # 2) Fallback via IPC: Bot-Prozess befragen, wenn Cache leer ist
     if not server_emojis:
         try:
-            async def _fetch_emojis_coro(gid: int):
-                bot = get_bot_instance()
-                if bot is None:
-                    return ("bot_unavailable", [])
-                g = bot.get_guild(gid)
-                if g is None:
-                    return ("guild_not_found", [])
-                try:
-                    emojis = await g.fetch_emojis()
-                except Exception as e:
-                    return (f"fetch_failed:{type(e).__name__}", [])
-                return ("ok", [(int(getattr(e, "id", 0)), bool(getattr(e, "animated", False)), getattr(e, "name", None)) for e in (emojis or [])])
-
             try:
                 timeout_val = float(os.getenv("ASTRA_EMOJI_FETCH_TIMEOUT", "10"))
             except Exception:
                 timeout_val = 10.0
-            status, fetched = submit_bot_task(_fetch_emojis_coro(guild_id), timeout=timeout_val)
-            if status != "ok":
-                logger.warning("Emoji fetch fallback status for guild %s: %s", guild_id, status)
-            tmp = []
-            for emoji_id, animated, name in (fetched or []):
-                if not emoji_id:
-                    continue
-                ext = "gif" if animated else "png"
-                url = f"https://cdn.discordapp.com/emojis/{emoji_id}.{ext}?v=1"
-                tmp.append({
-                    "id": str(emoji_id),
-                    "name": name,
-                    "animated": bool(animated),
-                    "url": url,
-                })
-            server_emojis = tmp
-            if status != "ok" and not server_emojis:
-                # Cache war leer und Fallback ist fehlgeschlagen → kein Erfolg vortäuschen
-                return jsonify(success=False, error=f"Emoji fetch failed for guild {guild_id}: {status}"), 502
-        except FuturesTimeoutError:
-            logger.error("Emoji fetch timed out for guild %s", guild_id)
-            return jsonify(success=False, error="Emoji fetch timed out"), 504
+
+            status_code, data = _ipc_request("/ipc/resources/emojis", {"guild_id": guild_id}, timeout=timeout_val)
+            if status_code == 200 and isinstance(data, dict) and data.get("success"):
+                seq = data.get("server_emojis") or []
+                # Validierung: Liste aus Objekten mit id/name/animated/url
+                if isinstance(seq, list):
+                    norm = []
+                    for e in seq:
+                        try:
+                            eid = str(e.get("id"))
+                            if not eid or eid == "0":
+                                continue
+                            name = e.get("name")
+                            animated = bool(e.get("animated", False))
+                            url = e.get("url")
+                            if not isinstance(url, str) or not url:
+                                # fehlende URL ignorieren
+                                ext = "gif" if animated else "png"
+                                url = f"https://cdn.discordapp.com/emojis/{eid}.{ext}?v=1"
+                            norm.append({"id": eid, "name": name, "animated": animated, "url": url})
+                        except Exception:
+                            continue
+                    server_emojis = norm
+                else:
+                    logger.warning("IPC emojis handler returned invalid payload for guild %s", guild_id)
+            elif status_code == 404 or (isinstance(data, dict) and data.get("code") == "guild_not_found"):
+                return jsonify(success=False, error="Server not found"), 404
+            elif status_code == 401:
+                logger.error("IPC unauthorized for emojis; check ASTRA_IPC_KEY")
+                return jsonify(success=False, error="IPC unauthorized"), 502
+            elif status_code == 504 or (isinstance(data, dict) and data.get("code") == "timeout"):
+                return jsonify(success=False, error="Emoji fetch timed out"), 504
+            elif status_code >= 500:
+                return jsonify(success=False, error="Emoji fetch failed"), 502
+            # Falls 200 aber leere Liste: als Erfolg mit leerem Array zurückgeben (Guild hat keine Emojis)
         except Exception:
-            logger.exception("Emoji fetch failed for guild %s", guild_id)
-            return jsonify(success=False, error="Emoji fetch failed"), 502
+            logger.exception("IPC request for emojis failed for guild %s", guild_id)
+            return jsonify(success=False, error="IPC unavailable"), 502
 
     return jsonify(success=True, server_emojis=server_emojis), 200
 

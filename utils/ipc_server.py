@@ -309,6 +309,7 @@ class BotIPC:
             web.post("/ipc/resources/channels", self._handle_channels),
             web.post("/ipc/resources/categories", self._handle_categories),
             web.post("/ipc/resources/members/lookup", self._handle_members_lookup),
+            web.post("/ipc/resources/emojis", self._handle_emojis),
             # Neue Profil-Endpunkte (Guild-spezifisch für den Bot)
             web.post("/ipc/profile/nickname", self._handle_profile_nickname),
             web.post("/ipc/profile/avatar", self._handle_profile_avatar),
@@ -436,6 +437,75 @@ class BotIPC:
         except Exception:
             logger.exception("IPC categories handler error")
             return web.json_response({"success": False, "code": "categories_failed"}, status=500)
+
+    async def _handle_emojis(self, request: web.Request) -> web.Response:
+        """Liefert Custom‑Emojis einer Guild. Fallback: fetch_emojis() bei leerem Cache.
+
+        Request JSON: { "guild_id": 1234567890 }
+
+        Response JSON (200): { "success": true, "server_emojis": [ { id, name, animated, url } ] }
+        Fehler: 401 unauthorized, 404 guild_not_found, 502 fetch_failed:*, 504 timeout
+        """
+        if not self._auth(request):
+            return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+        data = await self._json(request)
+        try:
+            guild_id_raw = data.get("guild_id")
+            if guild_id_raw is None:
+                return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+            guild_id = int(guild_id_raw)
+            g = self.bot.get_guild(guild_id)
+            if g is None:
+                return web.json_response({"success": False, "code": "guild_not_found"}, status=404)
+
+            def _serialize(seq):
+                out = []
+                for e in seq or []:
+                    try:
+                        eid = int(getattr(e, "id", 0))
+                        if not eid:
+                            continue
+                        animated = bool(getattr(e, "animated", False))
+                        ext = "gif" if animated else "png"
+                        url = f"https://cdn.discordapp.com/emojis/{eid}.{ext}?v=1"
+                        out.append({
+                            "id": str(eid),
+                            "name": getattr(e, "name", None),
+                            "animated": animated,
+                            "url": url,
+                        })
+                    except Exception:
+                        continue
+                return out
+
+            # Erst Cache verwenden
+            server_emojis = _serialize(getattr(g, "emojis", []) or [])
+
+            # Falls leer, on-demand nachladen
+            if not server_emojis:
+                try:
+                    # optionaler Timeout aus Env
+                    try:
+                        timeout_val = float(os.getenv("ASTRA_EMOJI_FETCH_TIMEOUT", "10"))
+                    except Exception:
+                        timeout_val = 10.0
+
+                    async def _fetch():
+                        return await g.fetch_emojis()
+
+                    emojis = await asyncio.wait_for(_fetch(), timeout=timeout_val)
+                    server_emojis = _serialize(emojis)
+                except asyncio.TimeoutError:
+                    logger.warning("IPC emojis fetch timed out for guild %s", guild_id)
+                    return web.json_response({"success": False, "code": "timeout"}, status=504)
+                except Exception as e:
+                    logger.warning("IPC emojis fetch failed for guild %s: %s", guild_id, type(e).__name__)
+                    return web.json_response({"success": False, "code": f"fetch_failed:{type(e).__name__}"}, status=502)
+
+            return web.json_response({"success": True, "server_emojis": server_emojis}, status=200)
+        except Exception:
+            logger.exception("IPC emojis handler error")
+            return web.json_response({"success": False, "code": "emojis_failed"}, status=500)
 
     async def _handle_members_lookup(self, request: web.Request) -> web.Response:
         """Löst User-IDs in Profile auf (innerhalb des Bot-Prozesses)."""
