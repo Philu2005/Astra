@@ -446,6 +446,19 @@ def guild_sync():
             return jsonify(success=False, error="Invalid sync payload"), 400
 
         result = guild_state_store.replace_all(guilds, stats, last_updated)
+        # Diagnose: Prüfen, ob die Ziel-Guild im gespeicherten Snapshot vorhanden ist
+        try:
+            _target_gid = 1141116981697859736
+            _cache = guild_state_store.get_guilds_ref()
+            _stored_count = len(_cache)
+            _present = _target_gid in _cache
+            logger.info(
+                "[Diag][GuildSync] Stored snapshot: guilds=%s | contains(1141116981697859736)=%s",
+                _stored_count,
+                _present,
+            )
+        except Exception:
+            logger.debug("[Diag][GuildSync] Stored-snapshot-Check fehlgeschlagen", exc_info=True)
         return jsonify(success=True, mode="full_snapshot", guilds=result["guilds"]), 200
 
     if mode == "stats_only":
@@ -2512,6 +2525,20 @@ def delete_reactionrole(guild_id: int, message_id: int):
     live_guild = getattr(bot, "get_guild", lambda _id: None)(guild_id) if bot is not None else None
     guild = live_guild or get_guild_cache().get(guild_id)
     if not guild:
+        try:
+            _cache = get_guild_cache()
+            _cache_count = len(_cache)
+            _in_cache = guild_id in _cache
+            _bot_is_none = bot is None
+            logger.info(
+                "[Diag][RR-DELETE] Guild not found: guild_id=%s | cache_count=%s | in_cache=%s | bot_none=%s",
+                guild_id,
+                _cache_count,
+                _in_cache,
+                _bot_is_none,
+            )
+        except Exception:
+            logger.debug("[Diag][RR-DELETE] Diagnose-Logging fehlgeschlagen", exc_info=True)
         return jsonify(success=False, error="Server not found"), 404
 
     perm_info = check_user_guild_permissions(None, guild, user_id, allow_api_fetch=False)

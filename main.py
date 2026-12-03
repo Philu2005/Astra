@@ -709,6 +709,20 @@ class Astra(commands.Bot):
         async with self.guild_sync_lock:
             start_total = time.perf_counter()
             try:
+                # Diagnose: Prüfen, ob Ziel-Guild im Live-Bot vorhanden ist
+                try:
+                    _target_gid = 1141116981697859736
+                    _live_guilds_count = len(self.guilds)
+                    _has_target = any(getattr(g, "id", None) == _target_gid for g in self.guilds)
+                    logging.info(
+                        "[Diag][GuildSync] Live-Guilds=%s | contains(1141116981697859736)=%s",
+                        _live_guilds_count,
+                        _has_target,
+                    )
+                except Exception:
+                    # Nur Diagnose – Fehler hier sollen den Sync nicht beeinflussen
+                    logging.debug("[Diag][GuildSync] Live-Guilds-Check fehlgeschlagen", exc_info=True)
+
                 serialization_start = time.perf_counter()
                 guilds = [await self._serialize_guild_for_sync(guild) for guild in self.guilds]
                 serialization_duration = time.perf_counter() - serialization_start
