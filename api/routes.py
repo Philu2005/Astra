@@ -1671,7 +1671,17 @@ def put_autorole(guild_id: int):
 
     # Rollen validieren, falls gesetzt
     def _validate_role(role_id: int) -> tuple[bool, str | None]:
-        role = getattr(guild, "get_role", lambda _id: None)(role_id)
+        # Rolle bevorzugt über die Live‑Bot‑Guild auflösen, dann über den Snapshot‑Cache
+        bot = get_bot_instance()
+        live_guild = getattr(bot, "get_guild", lambda _id: None)(guild_id) if bot is not None else None
+        role = None
+        if live_guild is not None:
+            try:
+                role = getattr(live_guild, "get_role", lambda _id: None)(role_id)
+            except Exception:
+                role = None
+        if role is None:
+            role = getattr(guild, "get_role", lambda _id: None)(role_id)
         if role is None:
             return False, "role_not_found"
         try:
@@ -1683,9 +1693,8 @@ def put_autorole(guild_id: int):
                 return False, "invalid_role"
 
         # Hierarchie mit Bot prüfen, falls Bot verfügbar
-        bot = get_bot_instance()
         if bot is not None:
-            g = getattr(bot, "get_guild", lambda _id: None)(guild_id)
+            g = live_guild or getattr(bot, "get_guild", lambda _id: None)(guild_id)
             if g and getattr(g, "me", None) and getattr(g.me, "top_role", None):
                 try:
                     if role >= g.me.top_role:
@@ -2490,11 +2499,26 @@ def republish_reactionrole(guild_id: int, message_id: int):
 @api_bp.route("/guilds/<int:guild_id>/reactionroles/<int:message_id>", methods=["DELETE"])
 @require_service_auth
 def delete_reactionrole(guild_id: int, message_id: int):
-    guild, error = _require_guild_and_perm_basic(guild_id)
-    if error:
-        return error
+    # Benutzer ermitteln und Berechtigungen prüfen (nicht überspringen)
+    raw_user_id = request.args.get("user_id") or request.headers.get("X-User-ID")
+    if not raw_user_id:
+        return jsonify(success=False, error="Missing required parameter: user_id"), 400
+    user_id = validate_user_id(raw_user_id)
+    if user_id is None:
+        return jsonify(success=False, error="Invalid user_id format"), 400
 
+    # Guild bevorzugt über Live‑Bot auflösen, dann über Snapshot‑Cache
     bot = get_bot_instance()
+    live_guild = getattr(bot, "get_guild", lambda _id: None)(guild_id) if bot is not None else None
+    guild = live_guild or get_guild_cache().get(guild_id)
+    if not guild:
+        return jsonify(success=False, error="Server not found"), 404
+
+    perm_info = check_user_guild_permissions(None, guild, user_id, allow_api_fetch=False)
+    if perm_info is None:
+        return jsonify(success=False, error="Forbidden: Insufficient permissions"), 403
+
+    # Optional: Discord‑Nachricht löschen (best effort), unabhängig von DB‑Löschung
     # Versuche, die Nachricht zu löschen (best effort)
     if bot is not None:
         ch = None
