@@ -31,8 +31,9 @@ async def fetch_rr_panels(pool: aiomysql.Pool, guild_id: int) -> list[dict]:
             rows = await cur.fetchall() or []
             return [
                 {
-                    "message_id": int(r["message_id"]),
-                    "channel_id": int(r["channel_id"]),
+                    # Snowflakes als Strings zurückgeben, um Präzisionsverlust im JS-Frontend zu vermeiden
+                    "message_id": str(r["message_id"]) if r.get("message_id") is not None else None,
+                    "channel_id": str(r["channel_id"]) if r.get("channel_id") is not None else None,
                     "style": r.get("style"),
                     "embed_title": r.get("embed_title"),
                     "embed_description": r.get("embed_description"),
@@ -86,9 +87,10 @@ async def fetch_rr_panel_detail(pool: aiomysql.Pool, guild_id: int, message_id: 
             entries = await cur.fetchall() or []
 
             return {
-                "message_id": int(msg["message_id"]),
-                "guild_id": int(msg["guild_id"]),
-                "channel_id": int(msg["channel_id"]),
+                # Snowflakes als Strings zurückgeben, um Präzisionsverlust zu vermeiden
+                "message_id": str(msg["message_id"]) if msg.get("message_id") is not None else None,
+                "guild_id": str(msg["guild_id"]) if msg.get("guild_id") is not None else None,
+                "channel_id": str(msg["channel_id"]) if msg.get("channel_id") is not None else None,
                 "style": msg.get("style"),
                 "embed_title": msg.get("embed_title"),
                 "embed_description": msg.get("embed_description"),

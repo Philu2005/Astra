@@ -1611,8 +1611,26 @@ def get_autorole(guild_id: int):
         if not role_id:
             return None
         try:
-            r = getattr(guild, "get_role", lambda _id: None)(int(role_id))
-            return getattr(r, "name", None)
+            # Bevorzugt Live‑Guild, dann Snapshot‑Cache (Dict)
+            bot = get_bot_instance()
+            live_g = getattr(bot, "get_guild", lambda _id: None)(guild_id) if bot is not None else None
+            if live_g is not None:
+                r = getattr(live_g, "get_role", lambda _id: None)(int(role_id))
+                if r is not None:
+                    return getattr(r, "name", None)
+            # Fallback: Snapshot‑Dict
+            if isinstance(guild, dict):
+                roles = (guild or {}).get("roles") or []
+                rid = int(role_id)
+                for rd in roles:
+                    try:
+                        if int(str(rd.get("id"))) == rid:
+                            return rd.get("name")
+                    except Exception:
+                        continue
+            else:
+                r = getattr(guild, "get_role", lambda _id: None)(int(role_id))
+                return getattr(r, "name", None)
         except Exception:
             return None
 
@@ -1684,30 +1702,57 @@ def put_autorole(guild_id: int):
 
     # Rollen validieren, falls gesetzt
     def _validate_role(role_id: int) -> tuple[bool, str | None]:
-        # Rolle bevorzugt über die Live‑Bot‑Guild auflösen, dann über den Snapshot‑Cache
+        # Rolle bevorzugt über die Live‑Bot‑Guild auflösen, dann über den Snapshot‑Cache (Dict)
         bot = get_bot_instance()
         live_guild = getattr(bot, "get_guild", lambda _id: None)(guild_id) if bot is not None else None
         role = None
+        role_from_live = False
         if live_guild is not None:
             try:
                 role = getattr(live_guild, "get_role", lambda _id: None)(role_id)
+                if role is not None:
+                    role_from_live = True
             except Exception:
                 role = None
         if role is None:
-            role = getattr(guild, "get_role", lambda _id: None)(role_id)
+            # Snapshot als Dict verwenden
+            if isinstance(guild, dict):
+                try:
+                    roles = (guild or {}).get("roles") or []
+                    rid = int(role_id)
+                    for rd in roles:
+                        try:
+                            if int(str(rd.get("id"))) == rid:
+                                role = rd  # Dict-Repräsentation
+                                break
+                        except Exception:
+                            continue
+                except Exception:
+                    role = None
+            else:
+                role = getattr(guild, "get_role", lambda _id: None)(role_id)
         if role is None:
             return False, "role_not_found"
+
+        # Prüfung auf @everyone
         try:
             if getattr(role, "is_default", lambda: False)():
                 return False, "invalid_role"
         except Exception:
-            # Fallback: Name prüfen
-            if getattr(role, "name", "@everyone") == "@everyone":
-                return False, "invalid_role"
+            # Fallback: Bei Dict oder generisch über Namen/Flag prüfen
+            try:
+                if isinstance(role, dict):
+                    if role.get("is_default") is True or (str(role.get("name")) == "@everyone"):
+                        return False, "invalid_role"
+                else:
+                    if getattr(role, "name", "@everyone") == "@everyone":
+                        return False, "invalid_role"
+            except Exception:
+                pass
 
-        # Hierarchie mit Bot prüfen, falls Bot verfügbar
-        if bot is not None:
-            g = live_guild or getattr(bot, "get_guild", lambda _id: None)(guild_id)
+        # Hierarchie mit Bot nur prüfen, wenn eine Live‑Guild UND eine Live‑Role vorliegt
+        if bot is not None and live_guild is not None and role_from_live:
+            g = live_guild
             if g and getattr(g, "me", None) and getattr(g.me, "top_role", None):
                 try:
                     if role >= g.me.top_role:
@@ -1715,8 +1760,8 @@ def put_autorole(guild_id: int):
                 except Exception:
                     # Vergleich nicht möglich – konservativ fehlschlagen
                     return False, "role_not_manageable"
-        # Wenn kein Bot verfügbar ist, akzeptieren wir die ID, DB wird geschrieben –
-        # tatsächliche Vergabe erfolgt ohnehin erst bei Join und kann dort fehlschlagen.
+        # Wenn kein Live‑Objekt verfügbar ist, akzeptieren wir die ID; DB schreibt und tatsächliche Vergabe
+        # erfolgt später zur Laufzeit.
         return True, None
 
     # Rollen NUR validieren, wenn das jeweilige Feature aktiviert werden soll
