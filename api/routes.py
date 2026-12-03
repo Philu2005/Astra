@@ -2044,7 +2044,7 @@ def create_reactionrole(guild_id: int):
         # Snapshot-Prüfung ist best effort – Fehler hier blockieren die Erstellung nicht.
         pass
 
-    # Entries validieren (Rollen existieren, nicht @everyone, optional: Label/Emoji)
+    # Entries validieren (Struktur, Label/Emoji). Die tatsächliche Rollenexistenz/Hierarchie prüft der Bot über IPC.
     role_payload = []
     for e in entries:
         if not isinstance(e, dict):
@@ -2054,24 +2054,6 @@ def create_reactionrole(guild_id: int):
         emoji = (e.get("emoji") or None)
         if not rid or not label:
             return jsonify(success=False, error="Invalid role entry"), 400
-        role = b_guild.get_role(int(rid))
-        if role is None:
-            return jsonify(success=False, code="role_not_found", error="Rolle existiert nicht auf diesem Server."), 400
-        try:
-            if role.is_default():
-                return jsonify(success=False, code="invalid_role", error="@everyone ist nicht erlaubt."), 400
-        except Exception:
-            if getattr(role, "name", "@everyone") == "@everyone":
-                return jsonify(success=False, code="invalid_role", error="@everyone ist nicht erlaubt."), 400
-
-        # Hierarchie-Check (Bot muss Rolle managen können)
-        if getattr(b_guild, "me", None) and getattr(b_guild.me, "top_role", None):
-            try:
-                if role >= b_guild.me.top_role:
-                    return jsonify(success=False, code="invalid_role", error="Die ausgewählte Rolle kann nicht verwaltet werden."), 400
-            except Exception:
-                return jsonify(success=False, code="invalid_role", error="Die ausgewählte Rolle kann nicht verwaltet werden."), 400
-
         role_payload.append({"role_id": int(rid), "label": label, "emoji": emoji})
 
     # Primär über IPC an den Bot veröffentlichen (prozessübergreifend)
@@ -2182,20 +2164,7 @@ def create_reactionrole(guild_id: int):
             timeout=8.0,
         )
     except Exception:
-        logger.exception("Failed to insert rr panel into DB; trying to delete discord message")
-        # Cleanup: versuche, die Nachricht zu löschen
-        def _delete_msg_coro():
-            async def _run():
-                try:
-                    m = await channel.fetch_message(int(message_id))
-                    await m.delete()
-                except Exception:
-                    pass
-            return _run()
-        try:
-            submit_bot_task(_delete_msg_coro(), timeout=6.0)
-        except Exception:
-            pass
+        logger.exception("Failed to insert rr panel into DB; skipping bot message cleanup (no IPC RR delete endpoint)")
         return jsonify(success=False, error="Failed to save panel"), 500
 
     return jsonify(success=True, message_id=str(message_id)), 200

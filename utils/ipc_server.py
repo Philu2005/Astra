@@ -116,6 +116,125 @@ class BotIPC:
             logger.exception("IPC update failed")
             return web.json_response({"success": False, "code": "update_failed"}, status=500)
 
+    async def _handle_rr_create(self, request: web.Request) -> web.Response:
+        """Erstellt ein Reaction-Role-Panel: sendet die Discord-Nachricht und gibt message_id zurück.
+        Erwartetes Payload:
+        {
+          guild_id, channel_id, style ("buttons"|"select"),
+          embed_title, embed_description, embed_color (hex ohne # oder int als string),
+          embed_image, embed_thumbnail,
+          entries: [{role_id, label, emoji}]
+        }
+        """
+        if not self._auth(request):
+            return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+        data = await self._json(request)
+        try:
+            guild_id = int(data.get("guild_id"))
+            channel_id = int(data.get("channel_id"))
+            style = str(data.get("style") or "").strip().lower()
+            embed_title = (data.get("embed_title") or "").strip()
+            embed_description = (data.get("embed_description") or None)
+            embed_color_raw = data.get("embed_color")
+            embed_image = (data.get("embed_image") or None)
+            embed_thumbnail = (data.get("embed_thumbnail") or None)
+            entries = data.get("entries") or []
+        except Exception:
+            return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+
+        if not guild_id or not channel_id or style not in {"buttons", "select"} or not embed_title or not isinstance(entries, list) or not entries:
+            return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+
+        guild = self.bot.get_guild(guild_id)
+        if guild is None:
+            return web.json_response({"success": False, "code": "guild_not_found"}, status=404)
+        try:
+            channel = guild.get_channel(channel_id) or await guild.fetch_channel(channel_id)
+        except Exception:
+            channel = None
+        if channel is None or getattr(channel, "guild", None) is None or channel.guild.id != guild_id:
+            return web.json_response({"success": False, "code": "invalid_channel"}, status=400)
+
+        # Rollen/Entries prüfen und vorbereiten
+        role_payload = []
+        for e in entries:
+            if not isinstance(e, dict):
+                return web.json_response({"success": False, "code": "invalid_entry"}, status=400)
+            try:
+                rid = int(e.get("role_id"))
+            except Exception:
+                return web.json_response({"success": False, "code": "invalid_role_id"}, status=400)
+            label = (e.get("label") or "").strip()
+            emoji = (e.get("emoji") or None)
+            if not rid or not label:
+                return web.json_response({"success": False, "code": "invalid_entry"}, status=400)
+            role = guild.get_role(rid)
+            if role is None:
+                return web.json_response({"success": False, "code": "role_not_found"}, status=400)
+            try:
+                if role.is_default():
+                    return web.json_response({"success": False, "code": "invalid_role"}, status=400)
+            except Exception:
+                if getattr(role, "name", "@everyone") == "@everyone":
+                    return web.json_response({"success": False, "code": "invalid_role"}, status=400)
+
+            # Hierarchie-Check
+            if getattr(guild, "me", None) and getattr(guild.me, "top_role", None):
+                try:
+                    if role >= guild.me.top_role:
+                        return web.json_response({"success": False, "code": "role_not_manageable"}, status=403)
+                except Exception:
+                    return web.json_response({"success": False, "code": "role_not_manageable"}, status=403)
+
+            role_payload.append({"role_id": rid, "label": label, "emoji": emoji})
+
+        # Embed erzeugen
+        color_val = None
+        try:
+            if isinstance(embed_color_raw, str) and embed_color_raw.strip():
+                s = embed_color_raw.strip().lower().lstrip("#")
+                color_val = int(s, 16)
+            elif isinstance(embed_color_raw, int):
+                color_val = int(embed_color_raw)
+        except Exception:
+            color_val = None
+
+        embed_kw = {}
+        if color_val is not None:
+            embed_kw["color"] = color_val
+        embed = discord.Embed(title=embed_title, description=embed_description or discord.Embed.Empty, **embed_kw)
+        if embed_thumbnail:
+            try:
+                embed.set_thumbnail(url=str(embed_thumbnail))
+            except Exception:
+                pass
+        if embed_image:
+            try:
+                embed.set_image(url=str(embed_image))
+            except Exception:
+                pass
+
+        # View erzeugen und Nachricht senden
+        try:
+            from cogs.reactionrole import ReactionRole
+            rr_cog = self.bot.get_cog("ReactionRole")
+            if rr_cog is None:
+                raise RuntimeError("ReactionRole cog not available")
+            view = await rr_cog.setup_persistent_view(role_payload, style) if asyncio.iscoroutinefunction(rr_cog.setup_persistent_view) else rr_cog.setup_persistent_view(role_payload, style)
+            msg = await channel.send(embed=embed, view=view)
+            try:
+                self.bot.add_view(view, message_id=msg.id)
+            except Exception:
+                pass
+            return web.json_response({"success": True, "message_id": str(msg.id), "channel_id": str(channel_id)}, status=200)
+        except asyncio.TimeoutError:
+            return web.json_response({"success": False, "code": "timeout"}, status=504)
+        except PermissionError:
+            return web.json_response({"success": False, "code": "permission_denied"}, status=403)
+        except Exception:
+            logger.exception("IPC rr create failed")
+            return web.json_response({"success": False, "code": "publish_failed"}, status=500)
+
     async def _handle_move(self, request: web.Request) -> web.Response:
         """
         Sicheres Verschieben eines Panels:
@@ -304,6 +423,8 @@ class BotIPC:
             web.post("/ipc/panel/move", self._handle_move),
             web.post("/ipc/panel/delete", self._handle_delete),
             web.post("/ipc/panel/delete_complete", self._handle_delete_complete),
+            # Reaction-Role Endpunkte
+            web.post("/ipc/reactionroles/create", self._handle_rr_create),
             # Ressourcen-Endpunkte für Dashboard-Dropdowns
             web.post("/ipc/resources/roles", self._handle_roles),
             web.post("/ipc/resources/channels", self._handle_channels),
