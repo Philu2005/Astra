@@ -59,6 +59,51 @@ logger = logging.getLogger("astra.api.routes")
 api_bp = Blueprint("internal_api", __name__)
 
 
+# =============================================
+#   Standard‑Emoji (Unicode) – Full List Loader
+# =============================================
+_STANDARD_EMOJIS_SMALL = [
+    "😀","😁","😂","🤣","😊","😍","😎","😢","😭","😡",
+    "👍","👎","🙏","👏","🙌","🔥","✨","🎉","✅","❌",
+    "❤️","💙","💚","💛","💜","🖤","🤍","🤎","💖","💯",
+]
+
+_standard_emojis_full_cache: list[str] | None = None
+
+
+def _load_standard_emojis_full() -> list[str] | None:
+    """Lädt einmalig die vollständige Unicode‑Emoji‑Liste aus opt/standard_emojis_full.json.
+
+    Format erwartet: JSON‑Array mit Strings, z. B. ["😀", "😁", ...].
+    Rückgabe: Liste oder None, wenn Datei fehlt/ungültig.
+    """
+    global _standard_emojis_full_cache
+    if _standard_emojis_full_cache is not None:
+        return _standard_emojis_full_cache
+    try:
+        # Pfad relativ zum Projektroot (dieses Modul liegt unter api/…)
+        project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
+        path = os.path.join(project_root, "opt", "standard_emojis_full.json")
+        if not os.path.exists(path):
+            logger.info("No full standard emoji list found at %s – using small default list", path)
+            _standard_emojis_full_cache = None
+            return None
+        import json
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, list) and all(isinstance(x, str) for x in data):
+            _standard_emojis_full_cache = data
+            logger.info("Loaded full standard emoji list: %d entries", len(data))
+            return _standard_emojis_full_cache
+        logger.warning("Invalid format in %s – expected array of strings", path)
+        _standard_emojis_full_cache = None
+        return None
+    except Exception as exc:
+        logger.warning("Failed to load full standard emoji list: %s", exc)
+        _standard_emojis_full_cache = None
+        return None
+
+
 def is_bot_ready() -> bool:
     """Prüft, ob ein verwertbarer Guild-Snapshot vorhanden und aktuell ist."""
     status = guild_state_store.get_sync_status()
@@ -1753,14 +1798,13 @@ def put_autorole(guild_id: int):
 @api_bp.route("/guilds/<int:guild_id>/emojis", methods=["GET"])
 @require_service_auth
 def get_guild_emojis(guild_id: int):
-    """Gibt die Emojis eines Servers zurück. Optional können einige Standard‑Unicode‑Emojis
-    per Query-Parameter `standard=1` mitgeliefert werden.
+    """Gibt IMMER beide Emoji-Listen zurück: Custom‑Emojis des Servers und eine Standard‑Unicode‑Liste.
 
     Antwortformat:
     {
       "success": true,
       "server_emojis": [ { id, name, animated, url } ],
-      "standard_emojis": [ "😀", "😂", ... ]  // nur wenn standard=1
+      "standard_emojis": [ "😀", "😂", ... ]
     }
     """
 
@@ -1783,40 +1827,82 @@ def get_guild_emojis(guild_id: int):
     if perm_info is None:
         return jsonify(success=False, error="Forbidden: Insufficient permissions"), 403
 
-    # Server-Emojis einsammeln
-    server_emojis = []
-    try:
-        for e in getattr(guild, "emojis", []) or []:
+    def _serialize_discord_emojis(seq) -> list[dict]:
+        out = []
+        for e in seq or []:
             try:
                 emoji_id = int(getattr(e, "id", 0))
+                if not emoji_id:
+                    continue
                 animated = bool(getattr(e, "animated", False))
                 ext = "gif" if animated else "png"
                 url = f"https://cdn.discordapp.com/emojis/{emoji_id}.{ext}?v=1"
-                server_emojis.append({
-                    "id": str(emoji_id) if emoji_id else None,
+                out.append({
+                    "id": str(emoji_id),
                     "name": getattr(e, "name", None),
                     "animated": animated,
                     "url": url,
                 })
             except Exception:
                 continue
-    except Exception:
-        server_emojis = []
+        return out
 
-    # Optionale kleine Standard-Emoji-Liste (ohne externe Abhängigkeiten)
-    include_standard = str(request.args.get("standard", "0")).strip().lower() in ("1", "true", "yes", "on")
+    # 1) Aus dem Cache lesen
+    server_emojis = _serialize_discord_emojis(getattr(guild, "emojis", []) or [])
+
+    # 2) Fallback: On‑Demand aus dem Bot nachladen, wenn leer
+    if not server_emojis:
+        try:
+            async def _fetch_emojis_coro(gid: int):
+                bot = get_bot_instance()
+                if bot is None:
+                    return []
+                g = bot.get_guild(gid)
+                if g is None:
+                    return []
+                try:
+                    emojis = await g.fetch_emojis()
+                except Exception:
+                    return []
+                return [(int(getattr(e, "id", 0)), bool(getattr(e, "animated", False)), getattr(e, "name", None)) for e in (emojis or [])]
+
+            fetched = submit_bot_task(_fetch_emojis_coro(guild_id), timeout=5.0)
+            tmp = []
+            for emoji_id, animated, name in fetched:
+                if not emoji_id:
+                    continue
+                ext = "gif" if animated else "png"
+                url = f"https://cdn.discordapp.com/emojis/{emoji_id}.{ext}?v=1"
+                tmp.append({
+                    "id": str(emoji_id),
+                    "name": name,
+                    "animated": bool(animated),
+                    "url": url,
+                })
+            server_emojis = tmp
+        except Exception:
+            # Wenn Nachladen fehlschlägt, bleiben wir bei der (leeren) Cache‑Liste
+            pass
+
+    # Kleine, feste Standard‑Emoji‑Liste immer mitsenden; optional volle Liste, falls vorhanden
+    standard_emojis = _STANDARD_EMOJIS_SMALL
+    standard_emojis_full = _load_standard_emojis_full()
+
     payload = {
         "success": True,
         "server_emojis": server_emojis,
+        "standard_emojis": standard_emojis,
     }
-    if include_standard:
-        payload["standard_emojis"] = [
-            "😀","😁","😂","🤣","😊","😍","😎","😢","😭","😡",
-            "👍","👎","🙏","👏","🙌","🔥","✨","🎉","✅","❌",
-            "❤️","💙","💚","💛","💜","🖤","🤍","🤎","💖","💯",
-        ]
+    if standard_emojis_full:
+        payload["standard_emojis_full"] = standard_emojis_full
 
-    return jsonify(payload), 200
+    resp = jsonify(payload)
+    # Einfache Cache‑Header setzen (volle Liste ändert sich selten)
+    try:
+        resp.headers["Cache-Control"] = "public, max-age=86400"
+    except Exception:
+        pass
+    return resp, 200
 
 
 # ---------------------------------------------
