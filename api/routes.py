@@ -44,6 +44,9 @@ from api.reactionrole_services import (
     fetch_rr_panel_detail as svc_rr_detail,
     insert_rr_panel as svc_rr_insert,
     delete_rr_panel as svc_rr_delete,
+    update_rr_meta as svc_rr_update_meta,
+    replace_rr_entries as svc_rr_replace_entries,
+    update_rr_message_channel as svc_rr_update_msg_ch,
 )
 from api.personalization_services import (
     load_personalization as svc_load_pers,
@@ -1940,6 +1943,9 @@ def create_reactionrole(guild_id: int):
     style = (payload.get("style") or "").strip().lower()
     embed_title = (payload.get("embed_title") or "").strip()
     embed_description = (payload.get("embed_description") or None)
+    embed_color_raw = payload.get("embed_color")
+    embed_image = (payload.get("embed_image") or None)
+    embed_thumbnail = (payload.get("embed_thumbnail") or None)
     entries = payload.get("entries")
 
     if not channel_id or not isinstance(style, str) or style not in ("buttons", "select"):
@@ -1996,7 +2002,31 @@ def create_reactionrole(guild_id: int):
             rr_cog = bot.get_cog("ReactionRole")
             if rr_cog is None:
                 raise RuntimeError("ReactionRole cog not available")
-            embed = discord.Embed(title=embed_title, description=embed_description or discord.Embed.Empty)
+            # Embed-Farbe verarbeiten (hex oder int), falls vorhanden
+            color_val = None
+            try:
+                if isinstance(embed_color_raw, str) and embed_color_raw.strip():
+                    s = embed_color_raw.strip().lower().lstrip("#")
+                    color_val = int(s, 16)
+                elif isinstance(embed_color_raw, int):
+                    color_val = int(embed_color_raw)
+            except Exception:
+                color_val = None
+
+            embed_kw = {}
+            if color_val is not None:
+                embed_kw["color"] = color_val
+            embed = discord.Embed(title=embed_title, description=embed_description or discord.Embed.Empty, **embed_kw)
+            if embed_thumbnail:
+                try:
+                    embed.set_thumbnail(url=str(embed_thumbnail))
+                except Exception:
+                    pass
+            if embed_image:
+                try:
+                    embed.set_image(url=str(embed_image))
+                except Exception:
+                    pass
             view = await rr_cog.setup_persistent_view(role_payload, style) if asyncio.iscoroutinefunction(rr_cog.setup_persistent_view) else rr_cog.setup_persistent_view(role_payload, style)
             msg = await channel.send(embed=embed, view=view)
             try:
@@ -2029,6 +2059,9 @@ def create_reactionrole(guild_id: int):
                 embed_title,
                 embed_description,
                 role_payload,
+                embed_color=(f"{int(embed_color_raw):06x}" if isinstance(embed_color_raw, int) else (str(embed_color_raw).lower().lstrip('#') if embed_color_raw else None)),
+                embed_image=embed_image,
+                embed_thumbnail=embed_thumbnail,
             ),
             timeout=8.0,
         )
@@ -2050,6 +2083,408 @@ def create_reactionrole(guild_id: int):
         return jsonify(success=False, error="Failed to save panel"), 500
 
     return jsonify(success=True, message_id=str(message_id)), 200
+
+
+@api_bp.route("/guilds/<int:guild_id>/reactionroles/<int:message_id>", methods=["PUT"])
+@require_service_auth
+def update_reactionrole_meta(guild_id: int, message_id: int):
+    """Aktualisiert Meta-Daten eines Reaction-Role-Panels (Titel, Beschreibung, Farbe/Bilder, Style) und editiert die Discord-Nachricht.
+    Body: beliebige Teilmenge von {embed_title, embed_description, embed_color, embed_image, embed_thumbnail, style}
+    """
+    guild, error = _require_guild_and_perm_basic(guild_id)
+    if error:
+        return error
+
+    payload = request.get_json(silent=True) or {}
+    allowed = {"embed_title", "embed_description", "embed_color", "embed_image", "embed_thumbnail", "style"}
+    update_data = {k: v for k, v in payload.items() if k in allowed}
+    if not update_data:
+        return jsonify(success=False, error="No updatable fields provided"), 400
+
+    pool = api_db.get_pool()
+    if pool is None:
+        return jsonify(success=False, error="Service temporarily unavailable"), 503
+
+    # Detail für Kanal-ID und aktuelle Einträge laden
+    try:
+        detail = api_db.run_coro(svc_rr_detail(pool, guild_id, message_id), timeout=6.0)
+    except Exception:
+        logger.exception("Failed to load rr detail before update")
+        return jsonify(success=False, error="Failed to load panel"), 500
+    if not detail:
+        return jsonify(success=False, error="Panel not found"), 404
+
+    # Zuerst DB aktualisieren (best effort)
+    try:
+        api_db.run_coro(
+            svc_rr_update_meta(
+                pool,
+                guild_id,
+                message_id,
+                embed_title=update_data.get("embed_title"),
+                embed_description=update_data.get("embed_description"),
+                embed_color=(str(update_data.get("embed_color")).lower().lstrip('#') if update_data.get("embed_color") is not None else None),
+                embed_image=update_data.get("embed_image"),
+                embed_thumbnail=update_data.get("embed_thumbnail"),
+                style=update_data.get("style"),
+            ),
+            timeout=6.0,
+        )
+    except Exception:
+        logger.exception("Failed to update rr meta in DB")
+        return jsonify(success=False, error="Failed to update panel"), 500
+
+    # Discord-Nachricht editieren
+    bot = get_bot_instance()
+    if bot is None:
+        return jsonify(success=False, error="Service not ready"), 503
+    channel_id = int(detail.get("channel_id"))
+    ch = bot.get_channel(channel_id)
+    if ch is None:
+        return jsonify(success=False, error="Channel not found"), 404
+
+    # Werte für Embed/Style ermitteln (neue Werte oder bestehende aus detail)
+    title = update_data.get("embed_title", detail.get("embed_title")) or discord.Embed.Empty
+    description = update_data.get("embed_description", detail.get("embed_description"))
+    color_val = None
+    color_raw = update_data.get("embed_color", detail.get("embed_color"))
+    try:
+        if isinstance(color_raw, str) and color_raw.strip():
+            color_val = int(color_raw.strip().lower().lstrip('#'), 16)
+        elif isinstance(color_raw, int):
+            color_val = int(color_raw)
+    except Exception:
+        color_val = None
+    embed = discord.Embed(title=title, description=description or discord.Embed.Empty, color=color_val) if color_val is not None else discord.Embed(title=title, description=description or discord.Embed.Empty)
+    thumb = update_data.get("embed_thumbnail", detail.get("embed_thumbnail"))
+    img = update_data.get("embed_image", detail.get("embed_image"))
+    if thumb:
+        try:
+            embed.set_thumbnail(url=str(thumb))
+        except Exception:
+            pass
+    if img:
+        try:
+            embed.set_image(url=str(img))
+        except Exception:
+            pass
+
+    def _edit_coro():
+        async def _run():
+            try:
+                msg = await ch.fetch_message(int(message_id))
+            except Exception:
+                return False
+            # Style-Wechsel? View neu aufbauen
+            view_obj = None
+            new_style = update_data.get("style")
+            if new_style:
+                rr_cog = bot.get_cog("ReactionRole")
+                if rr_cog is None:
+                    raise RuntimeError("ReactionRole cog not available")
+                role_payload = [
+                    {"role_id": int(e.get("role_id")), "label": e.get("label"), "emoji": e.get("emoji")}
+                    for e in (detail.get("entries") or [])
+                ]
+                view_obj = await rr_cog.setup_persistent_view(role_payload, new_style) if asyncio.iscoroutinefunction(rr_cog.setup_persistent_view) else rr_cog.setup_persistent_view(role_payload, new_style)
+                try:
+                    bot.add_view(view_obj, message_id=msg.id)
+                except Exception:
+                    pass
+            await msg.edit(embed=embed, view=view_obj)
+            return True
+        return _run()
+
+    try:
+        ok = submit_bot_task(_edit_coro(), timeout=10.0)
+    except FuturesTimeoutError:
+        return jsonify(success=False, error="Bot operation timeout"), 504
+    except Exception:
+        logger.exception("Failed to update rr message")
+        return jsonify(success=False, error="Failed to update message"), 500
+
+    if not ok:
+        return jsonify(success=False, error="Message not found"), 404
+    return jsonify(success=True), 200
+
+
+@api_bp.route("/guilds/<int:guild_id>/reactionroles/<int:message_id>/entries", methods=["PUT"])
+@require_service_auth
+def update_reactionrole_entries(guild_id: int, message_id: int):
+    guild, error = _require_guild_and_perm_basic(guild_id)
+    if error:
+        return error
+
+    payload = request.get_json(silent=True) or {}
+    entries = payload.get("entries")
+    if not isinstance(entries, list) or not entries:
+        return jsonify(success=False, error="entries required"), 400
+
+    bot = get_bot_instance()
+    if bot is None:
+        return jsonify(success=False, error="Service not ready"), 503
+    b_guild = bot.get_guild(guild_id)
+    if b_guild is None:
+        return jsonify(success=False, error="Server not found"), 404
+
+    role_payload = []
+    for e in entries:
+        if not isinstance(e, dict):
+            return jsonify(success=False, error="Invalid entry format"), 400
+        rid = validate_user_id(e.get("role_id"))
+        label = (e.get("label") or "").strip()
+        emoji = (e.get("emoji") or None)
+        if not rid or not label:
+            return jsonify(success=False, error="Invalid role entry"), 400
+        role = b_guild.get_role(int(rid))
+        if role is None:
+            return jsonify(success=False, code="role_not_found", error="Rolle existiert nicht auf diesem Server."), 400
+        try:
+            if role.is_default():
+                return jsonify(success=False, code="invalid_role", error="@everyone ist nicht erlaubt."), 400
+        except Exception:
+            if getattr(role, "name", "@everyone") == "@everyone":
+                return jsonify(success=False, code="invalid_role", error="@everyone ist nicht erlaubt."), 400
+        if getattr(b_guild, "me", None) and getattr(b_guild.me, "top_role", None):
+            try:
+                if role >= b_guild.me.top_role:
+                    return jsonify(success=False, code="invalid_role", error="Die ausgewählte Rolle kann nicht verwaltet werden."), 400
+            except Exception:
+                return jsonify(success=False, code="invalid_role", error="Die ausgewählte Rolle kann nicht verwaltet werden."), 400
+        role_payload.append({"role_id": int(rid), "label": label, "emoji": emoji})
+
+    # DB ersetzen
+    pool = api_db.get_pool()
+    if pool is None:
+        return jsonify(success=False, error="Service temporarily unavailable"), 503
+    try:
+        api_db.run_coro(svc_rr_replace_entries(pool, int(message_id), role_payload), timeout=8.0)
+    except Exception:
+        logger.exception("Failed to replace rr entries in DB")
+        return jsonify(success=False, error="Failed to update entries"), 500
+
+    # View in Discord neu bauen
+    try:
+        detail = api_db.run_coro(svc_rr_detail(pool, guild_id, message_id), timeout=6.0)
+    except Exception:
+        detail = None
+    if not detail:
+        return jsonify(success=False, error="Panel not found"), 404
+    channel = bot.get_channel(int(detail.get("channel_id")))
+    if channel is None:
+        return jsonify(success=False, error="Channel not found"), 404
+
+    def _rebuild_view_coro():
+        async def _run():
+            try:
+                msg = await channel.fetch_message(int(message_id))
+            except Exception:
+                return False
+            rr_cog = bot.get_cog("ReactionRole")
+            if rr_cog is None:
+                raise RuntimeError("ReactionRole cog not available")
+            view_obj = await rr_cog.setup_persistent_view(role_payload, detail.get("style")) if asyncio.iscoroutinefunction(rr_cog.setup_persistent_view) else rr_cog.setup_persistent_view(role_payload, detail.get("style"))
+            try:
+                bot.add_view(view_obj, message_id=msg.id)
+            except Exception:
+                pass
+            await msg.edit(view=view_obj)
+            return True
+        return _run()
+
+    try:
+        ok = submit_bot_task(_rebuild_view_coro(), timeout=10.0)
+    except FuturesTimeoutError:
+        return jsonify(success=False, error="Bot operation timeout"), 504
+    except Exception:
+        logger.exception("Failed to rebuild rr view")
+        return jsonify(success=False, error="Failed to rebuild view"), 500
+    if not ok:
+        return jsonify(success=False, error="Message not found"), 404
+    return jsonify(success=True), 200
+
+
+@api_bp.route("/guilds/<int:guild_id>/reactionroles/<int:message_id>/refresh", methods=["POST"])
+@require_service_auth
+def refresh_reactionrole(guild_id: int, message_id: int):
+    guild, error = _require_guild_and_perm_basic(guild_id)
+    if error:
+        return error
+    pool = api_db.get_pool()
+    if pool is None:
+        return jsonify(success=False, error="Service temporarily unavailable"), 503
+    try:
+        detail = api_db.run_coro(svc_rr_detail(pool, guild_id, message_id), timeout=6.0)
+    except Exception:
+        logger.exception("Failed to load rr detail for refresh")
+        return jsonify(success=False, error="Failed to load panel"), 500
+    if not detail:
+        return jsonify(success=False, error="Panel not found"), 404
+
+    bot = get_bot_instance()
+    if bot is None:
+        return jsonify(success=False, error="Service not ready"), 503
+    channel = bot.get_channel(int(detail.get("channel_id")))
+    if channel is None:
+        return jsonify(success=False, error="Channel not found"), 404
+
+    def _refresh_coro():
+        async def _run():
+            try:
+                msg = await channel.fetch_message(int(message_id))
+            except Exception:
+                return False
+            # Embed neu aufbauen
+            color_val = None
+            color_raw = detail.get("embed_color")
+            try:
+                if isinstance(color_raw, str) and color_raw.strip():
+                    color_val = int(color_raw.strip().lower().lstrip('#'), 16)
+                elif isinstance(color_raw, int):
+                    color_val = int(color_raw)
+            except Exception:
+                color_val = None
+            embed = discord.Embed(title=detail.get("embed_title"), description=detail.get("embed_description") or discord.Embed.Empty, color=color_val) if color_val is not None else discord.Embed(title=detail.get("embed_title"), description=detail.get("embed_description") or discord.Embed.Empty)
+            if detail.get("embed_thumbnail"):
+                try:
+                    embed.set_thumbnail(url=str(detail.get("embed_thumbnail")))
+                except Exception:
+                    pass
+            if detail.get("embed_image"):
+                try:
+                    embed.set_image(url=str(detail.get("embed_image")))
+                except Exception:
+                    pass
+            # View neu aufbauen
+            rr_cog = bot.get_cog("ReactionRole")
+            if rr_cog is None:
+                raise RuntimeError("ReactionRole cog not available")
+            role_payload = [
+                {"role_id": int(e.get("role_id")), "label": e.get("label"), "emoji": e.get("emoji")}
+                for e in (detail.get("entries") or [])
+            ]
+            view_obj = await rr_cog.setup_persistent_view(role_payload, detail.get("style")) if asyncio.iscoroutinefunction(rr_cog.setup_persistent_view) else rr_cog.setup_persistent_view(role_payload, detail.get("style"))
+            try:
+                bot.add_view(view_obj, message_id=msg.id)
+            except Exception:
+                pass
+            await msg.edit(embed=embed, view=view_obj)
+            return True
+        return _run()
+
+    try:
+        ok = submit_bot_task(_refresh_coro(), timeout=12.0)
+    except FuturesTimeoutError:
+        return jsonify(success=False, error="Bot operation timeout"), 504
+    except Exception:
+        logger.exception("Failed to refresh rr message")
+        return jsonify(success=False, error="Failed to refresh"), 500
+    if not ok:
+        return jsonify(success=False, error="Message not found"), 404
+    return jsonify(success=True), 200
+
+
+@api_bp.route("/guilds/<int:guild_id>/reactionroles/<int:message_id>/republish", methods=["POST"])
+@require_service_auth
+def republish_reactionrole(guild_id: int, message_id: int):
+    guild, error = _require_guild_and_perm_basic(guild_id)
+    if error:
+        return error
+    payload = request.get_json(silent=True) or {}
+    new_channel_id = validate_user_id(payload.get("channel_id"))
+    if not new_channel_id:
+        return jsonify(success=False, error="channel_id required"), 400
+
+    pool = api_db.get_pool()
+    if pool is None:
+        return jsonify(success=False, error="Service temporarily unavailable"), 503
+    try:
+        detail = api_db.run_coro(svc_rr_detail(pool, guild_id, message_id), timeout=6.0)
+    except Exception:
+        logger.exception("Failed to load rr detail for republish")
+        return jsonify(success=False, error="Failed to load panel"), 500
+    if not detail:
+        return jsonify(success=False, error="Panel not found"), 404
+
+    bot = get_bot_instance()
+    if bot is None:
+        return jsonify(success=False, error="Service not ready"), 503
+    ch = bot.get_channel(int(new_channel_id))
+    if ch is None or getattr(ch, "guild", None) is None or ch.guild.id != guild_id:
+        return jsonify(success=False, error="Channel does not belong to the guild"), 400
+
+    # Baue Embed und View aus DB-Detail neu
+    color_val = None
+    color_raw = detail.get("embed_color")
+    try:
+        if isinstance(color_raw, str) and color_raw.strip():
+            color_val = int(color_raw.strip().lower().lstrip('#'), 16)
+        elif isinstance(color_raw, int):
+            color_val = int(color_raw)
+    except Exception:
+        color_val = None
+    embed = discord.Embed(title=detail.get("embed_title"), description=detail.get("embed_description") or discord.Embed.Empty, color=color_val) if color_val is not None else discord.Embed(title=detail.get("embed_title"), description=detail.get("embed_description") or discord.Embed.Empty)
+    if detail.get("embed_thumbnail"):
+        try:
+            embed.set_thumbnail(url=str(detail.get("embed_thumbnail")))
+        except Exception:
+            pass
+    if detail.get("embed_image"):
+        try:
+            embed.set_image(url=str(detail.get("embed_image")))
+        except Exception:
+            pass
+    role_payload = [
+        {"role_id": int(e.get("role_id")), "label": e.get("label"), "emoji": e.get("emoji")}
+        for e in (detail.get("entries") or [])
+    ]
+
+    def _republish_coro():
+        async def _run():
+            rr_cog = bot.get_cog("ReactionRole")
+            if rr_cog is None:
+                raise RuntimeError("ReactionRole cog not available")
+            view_obj = await rr_cog.setup_persistent_view(role_payload, detail.get("style")) if asyncio.iscoroutinefunction(rr_cog.setup_persistent_view) else rr_cog.setup_persistent_view(role_payload, detail.get("style"))
+            msg = await ch.send(embed=embed, view=view_obj)
+            try:
+                bot.add_view(view_obj, message_id=msg.id)
+            except Exception:
+                pass
+            return msg.id
+        return _run()
+
+    try:
+        new_msg_id = submit_bot_task(_republish_coro(), timeout=12.0)
+    except FuturesTimeoutError:
+        return jsonify(success=False, error="Bot operation timeout"), 504
+    except Exception:
+        logger.exception("Failed to republish rr message")
+        return jsonify(success=False, error="Failed to republish"), 500
+
+    # Alte Nachricht best effort löschen
+    old_channel = bot.get_channel(int(detail.get("channel_id")))
+    def _delete_old():
+        async def _run():
+            try:
+                if old_channel:
+                    m = await old_channel.fetch_message(int(message_id))
+                    await m.delete()
+            except Exception:
+                pass
+        return _run()
+    try:
+        submit_bot_task(_delete_old(), timeout=6.0)
+    except Exception:
+        pass
+
+    # DB aktualisieren
+    try:
+        api_db.run_coro(svc_rr_update_msg_ch(pool, guild_id, int(message_id), int(new_msg_id), int(new_channel_id)), timeout=6.0)
+    except Exception:
+        logger.exception("Failed to update rr DB after republish")
+        return jsonify(success=False, error="Failed to finalize republish"), 500
+
+    return jsonify(success=True, message_id=str(new_msg_id), channel_id=str(new_channel_id)), 200
 
 
 @api_bp.route("/guilds/<int:guild_id>/reactionroles/<int:message_id>", methods=["DELETE"])

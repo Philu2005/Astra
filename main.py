@@ -10,6 +10,7 @@ import os
 from dotenv import load_dotenv
 from datetime import datetime, timezone
 import logging
+import json
 from threading import Lock
 from utils.db_scheme import run_sql_file
 from utils.logger import setup_logging
@@ -675,10 +676,29 @@ class Astra(commands.Bot):
                 async with aiohttp.ClientSession(timeout=timeout) as session:
                     async with session.post(bot_guild_sync_url, json=payload, headers=headers) as response:
                         if response.status < 400:
+                            logging.info("[GuildSync] Snapshot erfolgreich übertragen: HTTP %s", response.status)
                             return True
-                        logging.warning("[GuildSync] API antwortete mit HTTP %s (Versuch %s/%s).", response.status, attempt, bot_sync_retries)
+                        # Fehlgeschlagener Request: HTTP-Status, URL und vollständiger Antworttext protokollieren
+                        try:
+                            resp_text = await response.text()
+                        except Exception as _:
+                            resp_text = "<Antworttext konnte nicht gelesen werden>"
+                        logging.warning(
+                            "[GuildSync] API-Fehler beim POST (HTTP %s) auf %s – Versuch %s/%s. Antwort: %s",
+                            response.status,
+                            bot_guild_sync_url,
+                            attempt,
+                            bot_sync_retries,
+                            resp_text[:2000] if resp_text is not None else "<none>",
+                        )
             except Exception as e:
-                logging.warning("[GuildSync] API nicht erreichbar (Versuch %s/%s): %s", attempt, bot_sync_retries, e)
+                logging.warning(
+                    "[GuildSync] API nicht erreichbar – POST auf %s (Versuch %s/%s): %s",
+                    bot_guild_sync_url,
+                    attempt,
+                    bot_sync_retries,
+                    e,
+                )
 
             if attempt < bot_sync_retries:
                 await asyncio.sleep(min(5, attempt))
@@ -693,9 +713,19 @@ class Astra(commands.Bot):
                 guilds = [await self._serialize_guild_for_sync(guild) for guild in self.guilds]
                 serialization_duration = time.perf_counter() - serialization_start
                 
+                # Diagnose-Zusammenfassung der Snapshot-Daten
                 total_members = sum(g["_counts"]["members"] for g in guilds)
                 total_roles = sum(g["_counts"]["roles"] for g in guilds)
                 total_channels = sum(g["_counts"]["channels"] for g in guilds)
+                total_guilds = len(guilds)
+                logging.info(
+                    "[GuildSync] Serialisierung abgeschlossen: %s Guilds | Members=%s, Roles=%s, Channels=%s | Dauer=%.3fs",
+                    total_guilds,
+                    total_members,
+                    total_roles,
+                    total_channels,
+                    serialization_duration,
+                )
                 
                 payload = {
                     "mode": "full_snapshot",
@@ -704,14 +734,34 @@ class Astra(commands.Bot):
                     "guilds": guilds,
                 }
                 
+                # Payload-Größe (nur Größe loggen, keine Inhalte/PII)
+                try:
+                    payload_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+                    payload_mb = len(payload_bytes) / (1024 * 1024)
+                except Exception:
+                    payload_mb = -1
+                logging.info("[GuildSync] Payload-Größe: %.3f MB", payload_mb if payload_mb >= 0 else -1)
+                
                 transmission_start = time.perf_counter()
                 success = await self._post_internal_api(payload)
                 transmission_duration = time.perf_counter() - transmission_start
                 
                 total_duration = time.perf_counter() - start_total
                 
-                if not success:
-                    logging.error("[GuildSync] Snapshot-Übertragung fehlgeschlagen nach Retries.")
+                if success:
+                    logging.info(
+                        "[GuildSync] Vollständiger Snapshot erfolgreich übertragen | Serialisierung=%.3fs, Übertragung=%.3fs, Gesamt=%.3fs",
+                        serialization_duration,
+                        transmission_duration,
+                        total_duration,
+                    )
+                else:
+                    logging.error(
+                        "[GuildSync] Vollständiger Snapshot FEHLGESCHLAGEN | Serialisierung=%.3fs, Übertragung=%.3fs, Gesamt=%.3fs",
+                        serialization_duration,
+                        transmission_duration,
+                        total_duration,
+                    )
             except Exception:
                 logging.exception("[GuildSync] Fehler bei vollständiger Guild-Synchronisation.")
 
