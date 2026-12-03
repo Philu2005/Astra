@@ -2032,16 +2032,17 @@ def create_reactionrole(guild_id: int):
     if not isinstance(entries, list) or not entries:
         return jsonify(success=False, error="entries required"), 400
 
-    # Channel/Guild Zugehörigkeit prüfen (best effort)
-    bot = get_bot_instance()
-    if bot is None:
-        return jsonify(success=False, error="Service not ready"), 503
-    b_guild = bot.get_guild(guild_id)
-    if b_guild is None:
-        return jsonify(success=False, error="Server not found"), 404
-    channel = bot.get_channel(int(channel_id))
-    if channel is None or getattr(channel, "guild", None) is None or channel.guild.id != guild_id:
-        return jsonify(success=False, error="Channel does not belong to the guild"), 400
+    # Channel/Guild Zugehörigkeit prüfen (ohne lokale Bot-Abhängigkeit)
+    # Wenn Snapshot als Dict vorliegt, prüfen wir, ob der Kanal in der Guild existiert.
+    try:
+        if isinstance(guild, dict):
+            chans = (guild or {}).get("channels") or []
+            ch_ok = any(int(str(c.get("id"))) == int(channel_id) for c in chans if c is not None)
+            if not ch_ok:
+                return jsonify(success=False, error="Channel does not belong to the guild"), 400
+    except Exception:
+        # Snapshot-Prüfung ist best effort – Fehler hier blockieren die Erstellung nicht.
+        pass
 
     # Entries validieren (Rollen existieren, nicht @everyone, optional: Label/Emoji)
     role_payload = []
@@ -2073,53 +2074,91 @@ def create_reactionrole(guild_id: int):
 
         role_payload.append({"role_id": int(rid), "label": label, "emoji": emoji})
 
-    # Veröffentlichung im Bot-Loop
-    def _publish_coro():
-        async def _run():
-            rr_cog = bot.get_cog("ReactionRole")
-            if rr_cog is None:
-                raise RuntimeError("ReactionRole cog not available")
-            # Embed-Farbe verarbeiten (hex oder int), falls vorhanden
-            color_val = None
-            try:
-                if isinstance(embed_color_raw, str) and embed_color_raw.strip():
-                    s = embed_color_raw.strip().lower().lstrip("#")
-                    color_val = int(s, 16)
-                elif isinstance(embed_color_raw, int):
-                    color_val = int(embed_color_raw)
-            except Exception:
-                color_val = None
+    # Primär über IPC an den Bot veröffentlichen (prozessübergreifend)
+    ipc_payload = {
+        "guild_id": str(guild_id),
+        "channel_id": str(channel_id),
+        "style": style,
+        "embed_title": embed_title,
+        "embed_description": embed_description,
+        "embed_color": (f"{int(embed_color_raw):06x}" if isinstance(embed_color_raw, int) else (str(embed_color_raw).lower().lstrip('#') if embed_color_raw else None)),
+        "embed_image": embed_image,
+        "embed_thumbnail": embed_thumbnail,
+        "entries": [
+            {"role_id": str(it["role_id"] if isinstance(it["role_id"], int) else it["role_id"]), "label": it["label"], "emoji": it["emoji"]}
+            for it in role_payload
+        ],
+    }
+    status_code, data = _ipc_request("/ipc/reactionroles/create", ipc_payload, timeout=20.0)
+    if status_code == 200 and (data or {}).get("success"):
+        message_id = data.get("message_id")
+    else:
+        # Fallback auf lokale Bot-Bridge, falls Bot im selben Prozess aktiv ist
+        try:
+            bot_fb = get_bot_instance()
+            if bot_fb:
+                def _publish_coro():
+                    async def _run():
+                        rr_cog = bot_fb.get_cog("ReactionRole")
+                        if rr_cog is None:
+                            raise RuntimeError("ReactionRole cog not available")
+                        # Embed-Farbe verarbeiten (hex oder int), falls vorhanden
+                        color_val = None
+                        try:
+                            if isinstance(embed_color_raw, str) and embed_color_raw.strip():
+                                s = embed_color_raw.strip().lower().lstrip("#")
+                                color_val = int(s, 16)
+                            elif isinstance(embed_color_raw, int):
+                                color_val = int(embed_color_raw)
+                        except Exception:
+                            color_val = None
 
-            embed_kw = {}
-            if color_val is not None:
-                embed_kw["color"] = color_val
-            embed = discord.Embed(title=embed_title, description=embed_description or discord.Embed.Empty, **embed_kw)
-            if embed_thumbnail:
-                try:
-                    embed.set_thumbnail(url=str(embed_thumbnail))
-                except Exception:
-                    pass
-            if embed_image:
-                try:
-                    embed.set_image(url=str(embed_image))
-                except Exception:
-                    pass
-            view = await rr_cog.setup_persistent_view(role_payload, style) if asyncio.iscoroutinefunction(rr_cog.setup_persistent_view) else rr_cog.setup_persistent_view(role_payload, style)
-            msg = await channel.send(embed=embed, view=view)
-            try:
-                bot.add_view(view, message_id=msg.id)
-            except Exception:
-                pass
-            return msg.id
-        return _run()
+                        embed_kw = {}
+                        if color_val is not None:
+                            embed_kw["color"] = color_val
+                        embed = discord.Embed(title=embed_title, description=embed_description or discord.Embed.Empty, **embed_kw)
+                        if embed_thumbnail:
+                            try:
+                                embed.set_thumbnail(url=str(embed_thumbnail))
+                            except Exception:
+                                pass
+                        if embed_image:
+                            try:
+                                embed.set_image(url=str(embed_image))
+                            except Exception:
+                                pass
 
-    try:
-        message_id = submit_bot_task(_publish_coro(), timeout=10.0)
-    except FuturesTimeoutError:
-        return jsonify(success=False, error="Bot operation timeout"), 504
-    except Exception as e:
-        logger.exception("Failed to publish reaction role panel: %s", e)
-        return jsonify(success=False, error="Failed to publish panel"), 500
+                        # Channel über Bot holen
+                        ch = getattr(bot_fb, "get_channel", lambda _id: None)(int(channel_id))
+                        if ch is None:
+                            raise RuntimeError("Channel not found")
+
+                        view = await rr_cog.setup_persistent_view(role_payload, style) if asyncio.iscoroutinefunction(rr_cog.setup_persistent_view) else rr_cog.setup_persistent_view(role_payload, style)
+                        msg = await ch.send(embed=embed, view=view)
+                        try:
+                            bot_fb.add_view(view, message_id=msg.id)
+                        except Exception:
+                            pass
+                        return msg.id
+                    return _run()
+
+                message_id = submit_bot_task(_publish_coro(), timeout=15.0)
+            else:
+                # Kein lokaler Bot und IPC fehlgeschlagen → Fehlercode zurückgeben
+                code = (data or {}).get("code", "publish_failed")
+                if status_code in (400, 403, 404, 409, 410, 503, 504):
+                    return _api_error(status_code, code, None)
+                return _api_error(500, code, None)
+        except FuturesTimeoutError:
+            return _api_error(504, "timeout", "Publish timeout")
+        except PermissionError:
+            return _api_error(403, "permission_denied", "Missing permissions for target channel")
+        except Exception as e:
+            logger.debug("Bot-bridge RR publish fallback failed", exc_info=True)
+            code = (data or {}).get("code", "publish_failed")
+            if status_code in (400, 403, 404, 409, 410, 503, 504):
+                return _api_error(status_code, code, None)
+            return _api_error(500, code, None)
 
     # In DB eintragen
     pool = api_db.get_pool()
