@@ -1719,15 +1719,25 @@ def put_autorole(guild_id: int):
         # tatsächliche Vergabe erfolgt ohnehin erst bei Join und kann dort fehlschlagen.
         return True, None
 
-    for _, rid in (("join_role_id", join_role_id), ("bot_role_id", bot_role_id)):
-        if rid is not None:
-            ok, code = _validate_role(rid)
-            if not ok:
-                if code == "role_not_found":
-                    return jsonify(success=False, code="role_not_found", error="Rolle existiert nicht auf diesem Server."), 400
-                if code == "role_not_manageable":
-                    return jsonify(success=False, code="invalid_role", error="Die ausgewählte Rolle kann nicht verwaltet werden."), 400
-                return jsonify(success=False, code="invalid_role", error="Ungültige Rolle."), 400
+    # Rollen NUR validieren, wenn das jeweilige Feature aktiviert werden soll
+    # (Deaktivierte Features sollen nicht an veralteten/ungültigen gespeicherten IDs scheitern.)
+    if join_enabled is True and join_role_id is not None:
+        ok, code = _validate_role(join_role_id)
+        if not ok:
+            if code == "role_not_found":
+                return jsonify(success=False, code="role_not_found", error="Rolle existiert nicht auf diesem Server."), 400
+            if code == "role_not_manageable":
+                return jsonify(success=False, code="invalid_role", error="Die ausgewählte Rolle kann nicht verwaltet werden."), 400
+            return jsonify(success=False, code="invalid_role", error="Ungültige Rolle."), 400
+
+    if bot_enabled is True and bot_role_id is not None:
+        ok, code = _validate_role(bot_role_id)
+        if not ok:
+            if code == "role_not_found":
+                return jsonify(success=False, code="role_not_found", error="Rolle existiert nicht auf diesem Server."), 400
+            if code == "role_not_manageable":
+                return jsonify(success=False, code="invalid_role", error="Die ausgewählte Rolle kann nicht verwaltet werden."), 400
+            return jsonify(success=False, code="invalid_role", error="Ungültige Rolle."), 400
 
     pool = api_db.get_pool()
     if pool is None:
