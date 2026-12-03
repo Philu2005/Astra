@@ -11,20 +11,20 @@ async def fetch_rr_panels(pool: aiomysql.Pool, guild_id: int) -> list[dict]:
                 await cur.execute(
                     """
                     SELECT message_id, channel_id, style, embed_title, embed_description,
-                           embed_color, embed_image, embed_thumbnail, created_at
+                           embed_color, embed_image, embed_thumbnail
                     FROM reactionrole_messages
                     WHERE guild_id=%s
-                    ORDER BY created_at DESC
+                    ORDER BY message_id DESC
                     """,
                     (guild_id,),
                 )
             except Exception:
                 await cur.execute(
                     """
-                    SELECT message_id, channel_id, style, embed_title, embed_description, created_at
+                    SELECT message_id, channel_id, style, embed_title, embed_description
                     FROM reactionrole_messages
                     WHERE guild_id=%s
-                    ORDER BY created_at DESC
+                    ORDER BY message_id DESC
                     """,
                     (guild_id,),
                 )
@@ -39,7 +39,8 @@ async def fetch_rr_panels(pool: aiomysql.Pool, guild_id: int) -> list[dict]:
                     "embed_color": r.get("embed_color"),
                     "embed_image": r.get("embed_image"),
                     "embed_thumbnail": r.get("embed_thumbnail"),
-                    "created_at": r.get("created_at").isoformat() if r.get("created_at") else None,
+                    # created_at existiert in AstraDB/AstraDev nicht; API-Vertrag behält Feld bei
+                    "created_at": None,
                 }
                 for r in rows
             ]
@@ -52,7 +53,7 @@ async def fetch_rr_panel_detail(pool: aiomysql.Pool, guild_id: int, message_id: 
                 await cur.execute(
                     """
                     SELECT message_id, guild_id, channel_id, style, embed_title, embed_description,
-                           embed_color, embed_image, embed_thumbnail, created_at
+                           embed_color, embed_image, embed_thumbnail
                     FROM reactionrole_messages
                     WHERE guild_id=%s AND message_id=%s
                     LIMIT 1
@@ -62,7 +63,7 @@ async def fetch_rr_panel_detail(pool: aiomysql.Pool, guild_id: int, message_id: 
             except Exception:
                 await cur.execute(
                     """
-                    SELECT message_id, guild_id, channel_id, style, embed_title, embed_description, created_at
+                    SELECT message_id, guild_id, channel_id, style, embed_title, embed_description
                     FROM reactionrole_messages
                     WHERE guild_id=%s AND message_id=%s
                     LIMIT 1
@@ -94,7 +95,8 @@ async def fetch_rr_panel_detail(pool: aiomysql.Pool, guild_id: int, message_id: 
                 "embed_color": msg.get("embed_color"),
                 "embed_image": msg.get("embed_image"),
                 "embed_thumbnail": msg.get("embed_thumbnail"),
-                "created_at": msg.get("created_at").isoformat() if msg.get("created_at") else None,
+                # created_at existiert in AstraDB/AstraDev nicht; API-Vertrag behält Feld bei
+                "created_at": None,
                 "entries": [
                     {
                         "id": int(e["id"]),
