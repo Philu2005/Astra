@@ -671,26 +671,72 @@ class Astra(commands.Bot):
 
         headers = {"Authorization": f"Bearer {internal_api_key}"}
         timeout = aiohttp.ClientTimeout(total=30)
+        expected_mode = payload.get("mode")
+        expected_guilds = len(payload.get("guilds", [])) if expected_mode == "full_snapshot" else None
+
         for attempt in range(1, bot_sync_retries + 1):
             try:
                 async with aiohttp.ClientSession(timeout=timeout) as session:
                     async with session.post(bot_guild_sync_url, json=payload, headers=headers) as response:
-                        if response.status < 400:
-                            logging.info("[GuildSync] Snapshot erfolgreich übertragen: HTTP %s", response.status)
-                            return True
-                        # Fehlgeschlagener Request: HTTP-Status, URL und vollständiger Antworttext protokollieren
+                        status_ok = 200 <= response.status < 300
+                        # Versuche JSON zu lesen (auch bei Fehler zur Diagnose)
+                        resp_text = None
+                        resp_json = None
                         try:
                             resp_text = await response.text()
-                        except Exception as _:
-                            resp_text = "<Antworttext konnte nicht gelesen werden>"
-                        logging.warning(
-                            "[GuildSync] API-Fehler beim POST (HTTP %s) auf %s – Versuch %s/%s. Antwort: %s",
-                            response.status,
-                            bot_guild_sync_url,
-                            attempt,
-                            bot_sync_retries,
-                            resp_text[:2000] if resp_text is not None else "<none>",
-                        )
+                            resp_json = json.loads(resp_text)
+                        except Exception:
+                            resp_json = None
+
+                        if status_ok:
+                            # Strenge Validierung für Full-Snapshot
+                            if expected_mode == "full_snapshot":
+                                valid = (
+                                    isinstance(resp_json, dict)
+                                    and bool(resp_json.get("success") is True)
+                                    and resp_json.get("mode") == "full_snapshot"
+                                    and isinstance(resp_json.get("guilds"), int)
+                                    and (expected_guilds is None or resp_json.get("guilds") == expected_guilds)
+                                )
+                                if valid:
+                                    logging.info(
+                                        "[GuildSync] Bestätigt: success=true, mode=full_snapshot, guilds=%s (HTTP %s)",
+                                        resp_json.get("guilds"),
+                                        response.status,
+                                    )
+                                    return True
+                                else:
+                                    # Ungültige/unerwartete Antwort trotz 2xx
+                                    short = (resp_text or "")[:500]
+                                    logging.warning(
+                                        "[GuildSync] Unerwartete Erfolgsantwort validiert NICHT – Versuch %s/%s | HTTP %s | Antwort: %s",
+                                        attempt,
+                                        bot_sync_retries,
+                                        response.status,
+                                        short,
+                                    )
+                            else:
+                                # Für andere Modi (z. B. stats_only) genügt success=true
+                                if isinstance(resp_json, dict) and bool(resp_json.get("success") is True):
+                                    return True
+                                logging.warning(
+                                    "[GuildSync] Erfolgsstatus aber ungültiges JSON für Modus %s – Versuch %s/%s | HTTP %s",
+                                    expected_mode,
+                                    attempt,
+                                    bot_sync_retries,
+                                    response.status,
+                                )
+                        else:
+                            # Fehlgeschlagener Request: HTTP-Status, URL und kurze Antwort protokollieren
+                            short = (resp_text or "")[:1000]
+                            logging.warning(
+                                "[GuildSync] API-Fehler beim POST (HTTP %s) auf %s – Versuch %s/%s. Antwort: %s",
+                                response.status,
+                                bot_guild_sync_url,
+                                attempt,
+                                bot_sync_retries,
+                                short if short else "<none>",
+                            )
             except Exception as e:
                 logging.warning(
                     "[GuildSync] API nicht erreichbar – POST auf %s (Versuch %s/%s): %s",

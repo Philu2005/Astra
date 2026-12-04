@@ -59,6 +59,12 @@ from api.upload_utils import safe_save_guild_image, safe_delete_file, MAX_IMAGE_
 
 logger = logging.getLogger("astra.api.routes")
 
+# Interner Zustand für Heartbeat-Logging (Zustandswechsel/Rate-Limit)
+_last_ready_state: bool | None = None
+_last_ready_reason: str | None = None
+_last_heartbeat_log_ts: float = 0.0
+_HEARTBEAT_LOG_MIN_INTERVAL = 10.0  # Sekunden, um Logflut zu vermeiden
+
 api_bp = Blueprint("internal_api", __name__)
 
 
@@ -68,12 +74,41 @@ api_bp = Blueprint("internal_api", __name__)
 
 def is_bot_ready() -> bool:
     """Prüft, ob ein verwertbarer Guild-Snapshot vorhanden und aktuell ist."""
+    ready, _reason, _ = _is_bot_ready_detailed()
+    return ready
+
+
+def _is_bot_ready_detailed() -> tuple[bool, str, dict]:
+    """Liefert detailliertere Readiness-Infos für internes Logging.
+
+    Returns:
+        (ready, reason, meta)
+        reason: 'ok' | 'snapshot_missing' | 'snapshot_stale'
+        meta: { 'last_full_sync_ts': float|None, 'age': float|None, 'max_age': float }
+    """
     status = guild_state_store.get_sync_status()
     full_sync_ts = status.get("last_full_sync_ts")
-    if full_sync_ts is None:
-        return False
     max_age = float(current_app.config.get("GUILD_SNAPSHOT_STALE_AFTER_SECONDS", 120))
-    return (time.time() - full_sync_ts) <= max_age
+
+    now = time.time()
+    if full_sync_ts is None:
+        return False, "snapshot_missing", {
+            "last_full_sync_ts": None,
+            "age": None,
+            "max_age": max_age,
+        }
+    age = now - full_sync_ts
+    if age > max_age:
+        return False, "snapshot_stale", {
+            "last_full_sync_ts": full_sync_ts,
+            "age": age,
+            "max_age": max_age,
+        }
+    return True, "ok", {
+        "last_full_sync_ts": full_sync_ts,
+        "age": age,
+        "max_age": max_age,
+    }
 
 
 def get_guild_cache() -> dict:
@@ -453,18 +488,40 @@ def heartbeat():
         return jsonify(success=False, error="Invalid heartbeat payload"), 400
 
     ts = heartbeat_state.update(payload)
-    logging.getLogger("astra.api").debug(
-        "[Heartbeat] State aktualisiert (age=0s, ready=%s, gw=%s, connecting=%s)",
-        bool(payload.get("is_ready", False)),
-        bool(payload.get("gateway_connected", False)),
-        bool(payload.get("is_connecting", False)),
-    )
-    return jsonify(success=True, sync_required=not is_bot_ready()), 200
+    ready, reason, meta = _is_bot_ready_detailed()
+
+    # Bedingtes INFO-Logging bei Zustandswechsel oder wenn Sync benötigt wird
+    global _last_ready_state, _last_ready_reason, _last_heartbeat_log_ts
+    now = time.time()
+    should_log = (ready != _last_ready_state) or (reason != _last_ready_reason) or (not ready)
+    if should_log and (now - _last_heartbeat_log_ts >= _HEARTBEAT_LOG_MIN_INTERVAL):
+        _last_ready_state = ready
+        _last_ready_reason = reason
+        _last_heartbeat_log_ts = now
+        try:
+            import os as _os
+            _store_id = id(guild_state_store)
+            logger.info(
+                "[Heartbeat] Readiness geändert/erforderlich | pid=%s store_id=%s ready=%s reason=%s last_full_sync_ts=%s age=%.3f max_age=%.3f",
+                _os.getpid(),
+                _store_id,
+                ready,
+                reason,
+                meta.get("last_full_sync_ts"),
+                -1.0 if meta.get("age") is None else float(meta.get("age")),
+                float(meta.get("max_age", 0.0)),
+            )
+        except Exception:
+            logger.debug("[Heartbeat] Readiness-Log fehlgeschlagen", exc_info=True)
+
+    return jsonify(success=True, sync_required=not ready), 200
 
 
 @api_bp.route("/guild-sync", methods=["POST"])
 @require_service_auth
 def guild_sync():
+    _pid = os.getpid()
+    _req_start = time.perf_counter()
     payload = request.get_json(silent=True)
     if not isinstance(payload, dict):
         return jsonify(success=False, error="Invalid sync payload"), 400
@@ -482,21 +539,42 @@ def guild_sync():
         if not _validate_last_updated(last_updated):
             return jsonify(success=False, error="Invalid sync payload"), 400
 
-        result = guild_state_store.replace_all(guilds, stats, last_updated)
-        # Diagnose: Prüfen, ob die Ziel-Guild im gespeicherten Snapshot vorhanden ist
+        # Verarbeitung und Diagnose-Logging
+        _mode = "full_snapshot"
+        _in_count = len(guilds)
         try:
-            _target_gid = 1141116981697859736
+            result = guild_state_store.replace_all(guilds, stats, last_updated)
             _cache = guild_state_store.get_guilds_ref()
-            _stored_count = len(_cache)
+            _out_count = len(_cache)
+            _target_gid = 1141116981697859736
             _present = _target_gid in _cache
+            _status_meta = guild_state_store.get_sync_status()
+            _last_full_sync_ts = _status_meta.get("last_full_sync_ts")
+            _dur = time.perf_counter() - _req_start
             logger.info(
-                "[Diag][GuildSync] Stored snapshot: guilds=%s | contains(1141116981697859736)=%s",
-                _stored_count,
+                "[GuildSync] pid=%s mode=%s in_guilds=%s out_guilds=%s contains(1141116981697859736)=%s store_id=%s last_full_sync_ts=%s duration=%.4fs result=success",
+                _pid,
+                _mode,
+                _in_count,
+                _out_count,
                 _present,
+                id(guild_state_store),
+                _last_full_sync_ts,
+                _dur,
             )
+            return jsonify(success=True, mode="full_snapshot", guilds=result["guilds"]), 200
         except Exception:
-            logger.debug("[Diag][GuildSync] Stored-snapshot-Check fehlgeschlagen", exc_info=True)
-        return jsonify(success=True, mode="full_snapshot", guilds=result["guilds"]), 200
+            _dur = time.perf_counter() - _req_start
+            logger.exception(
+                "[GuildSync] pid=%s mode=%s in_guilds=%s store_id=%s duration=%.4fs result=exception",
+                _pid,
+                _mode,
+                _in_count,
+                id(guild_state_store),
+                _dur,
+            )
+            # Trotzdem eine generische Fehlerrückgabe senden
+            return jsonify(success=False, error="Sync failed"), 500
 
     if mode == "stats_only":
         if not _validate_stats_payload(stats):
