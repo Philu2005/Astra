@@ -546,7 +546,7 @@ class Astra(commands.Bot):
         await self._sync_global_stats()
 
         if self.guild_snapshot_task is None or self.guild_snapshot_task.done():
-            logging.info("[GuildSync] Starte Snapshot-Loop…")
+            logging.debug("[GuildSync] Starte Snapshot-Loop…")
             self.guild_snapshot_task = asyncio.create_task(self._guild_snapshot_loop())
 
     async def _ensure_website_stats_row(self):
@@ -699,7 +699,7 @@ class Astra(commands.Bot):
                                     and (expected_guilds is None or resp_json.get("guilds") == expected_guilds)
                                 )
                                 if valid:
-                                    logging.info(
+                                    logging.debug(
                                         "[GuildSync] Bestätigt: success=true, mode=full_snapshot, guilds=%s (HTTP %s)",
                                         resp_json.get("guilds"),
                                         response.status,
@@ -760,7 +760,7 @@ class Astra(commands.Bot):
                     _target_gid = 1141116981697859736
                     _live_guilds_count = len(self.guilds)
                     _has_target = any(getattr(g, "id", None) == _target_gid for g in self.guilds)
-                    logging.info(
+                    logging.debug(
                         "[Diag][GuildSync] Live-Guilds=%s | contains(1141116981697859736)=%s",
                         _live_guilds_count,
                         _has_target,
@@ -778,7 +778,7 @@ class Astra(commands.Bot):
                 total_roles = sum(g["_counts"]["roles"] for g in guilds)
                 total_channels = sum(g["_counts"]["channels"] for g in guilds)
                 total_guilds = len(guilds)
-                logging.info(
+                logging.debug(
                     "[GuildSync] Serialisierung abgeschlossen: %s Guilds | Members=%s, Roles=%s, Channels=%s | Dauer=%.3fs",
                     total_guilds,
                     total_members,
@@ -800,7 +800,7 @@ class Astra(commands.Bot):
                     payload_mb = len(payload_bytes) / (1024 * 1024)
                 except Exception:
                     payload_mb = -1
-                logging.info("[GuildSync] Payload-Größe: %.3f MB", payload_mb if payload_mb >= 0 else -1)
+                logging.debug("[GuildSync] Payload-Größe: %.3f MB", payload_mb if payload_mb >= 0 else -1)
                 
                 transmission_start = time.perf_counter()
                 success = await self._post_internal_api(payload)
@@ -809,7 +809,7 @@ class Astra(commands.Bot):
                 total_duration = time.perf_counter() - start_total
                 
                 if success:
-                    logging.info(
+                    logging.debug(
                         "[GuildSync] Vollständiger Snapshot erfolgreich übertragen | Serialisierung=%.3fs, Übertragung=%.3fs, Gesamt=%.3fs",
                         serialization_duration,
                         transmission_duration,
