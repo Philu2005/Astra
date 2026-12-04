@@ -388,6 +388,43 @@ def health_ready():
     # Minimaler, unkritischer Output ohne Geheimnisse
     return jsonify(success=True, ready=key_present), 200
 
+@api_bp.route("/diagnostics/guild-state", methods=["GET"])
+def diagnostics_guild_state():
+    """Temporäre Diagnose des Guild-State im laufenden API-Prozess."""
+    import os
+    import time
+
+    status = guild_state_store.get_sync_status()
+    guilds = guild_state_store.get_guilds_ref()
+
+    full_sync_ts = status.get("last_full_sync_ts")
+    snapshot_age = (
+        round(time.time() - full_sync_ts, 2)
+        if full_sync_ts is not None
+        else None
+    )
+
+    max_age = float(
+        current_app.config.get("GUILD_SNAPSHOT_STALE_AFTER_SECONDS", 120)
+    )
+
+    return jsonify({
+        "success": True,
+        "process_id": os.getpid(),
+        "store_id": id(guild_state_store),
+        "guild_count": len(guilds),
+        "target_guild_present": 1141116981697859736 in guilds,
+        "last_full_sync_ts": full_sync_ts,
+        "last_stats_update_ts": status.get("last_stats_update_ts"),
+        "last_update_ts": status.get("last_update_ts"),
+        "last_successful_sync_at": status.get("last_successful_sync_at"),
+        "snapshot_age_seconds": snapshot_age,
+        "max_snapshot_age_seconds": max_age,
+        "ready": (
+            full_sync_ts is not None
+            and (time.time() - full_sync_ts) <= max_age
+        ),
+    }), 200
 
 @api_bp.route("/heartbeat", methods=["POST"])
 @require_service_auth
