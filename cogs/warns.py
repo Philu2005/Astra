@@ -2006,6 +2006,17 @@ class Warn(commands.Cog):
         if msg.author.bot or msg.guild is None:
             return
 
+        # Admin/Owner-Ausnahme: Server-Owner und Mitglieder mit Administrator-Recht
+        # sollen nicht vom Automod (Caps/Blacklist) betroffen sein.
+        try:
+            perms = getattr(msg.author, "guild_permissions", None)
+            is_admin = bool(perms and getattr(perms, "administrator", False))
+        except Exception:
+            is_admin = False
+
+        if msg.author.id == msg.guild.owner_id or is_admin:
+            return
+
         caps_triggered = False
 
         # ---------------------------------------------------------
