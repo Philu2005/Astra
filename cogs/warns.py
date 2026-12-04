@@ -1822,7 +1822,8 @@ class Warn(commands.Cog):
         if not cleaned:
             return None
         # Wortgrenzen nutzen, um unbeabsichtigte Teiltreffer zu vermeiden
-        pattern = r"(?:\\b(?:" + "|".join(cleaned) + r")\\b)"
+        # Wichtig: nur eine Backslash-Ebene für \b, damit der Regex-Engine die Wortgrenze erkennt
+        pattern = r"(?:\b(?:" + "|".join(cleaned) + r")\b)"
         try:
             return re.compile(pattern, re.IGNORECASE | re.UNICODE)
         except re.error:
