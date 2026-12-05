@@ -2703,22 +2703,37 @@ class Ticket(app_commands.Group):
         except Exception as e:
             await interaction.edit_original_response(content=f"<:Astra_x:1141303954555289600> Fehler beim Löschen: {e}")
 
-    # Ticket-Log konfigurieren
-    @app_commands.command(name="log", description="Richte einen Ticket-Log-Kanal ein/aus.")
-    @app_commands.describe(argument="Einschalten oder Ausschalten.", channel="Log-Kanal")
+    # Ticket-Log konfigurieren (Gruppen-Subcommand: /ticket log)
+    @app_commands.command(name="log", description="Ticket-Log hinzufügen/ändern und ein-/ausschalten.")
+    @app_commands.describe(argument="Einschalten (mit Kanal) oder Ausschalten.", channel="Log-Kanal (bei Einschalten erforderlich)")
     @app_commands.checks.has_permissions(manage_channels=True)
-    async def ticketlog(self, interaction: discord.Interaction, argument: Literal["Einschalten", "Ausschalten"], channel: Optional[discord.TextChannel] = None):
+    async def ticketlog(self, interaction: discord.Interaction, argument: Literal["Einschalten", "Ausschalten", "Hinzufügen", "Ändern"], channel: Optional[discord.TextChannel] = None):
         async with self.bot.pool.acquire() as conn:  # type: ignore[attr-defined]
             async with conn.cursor() as cur:
-                if argument == "Einschalten":
+                enable_alias = argument in ("Einschalten", "Hinzufügen", "Ändern")
+                if enable_alias:
                     if not channel:
                         return await interaction.response.send_message("<:Astra_x:1141303954555289600> Bitte gib einen Log-Kanal an.", ephemeral=True)
-                    await cur.execute("REPLACE INTO ticketlog (guildID, channelID, panel_key) VALUES (%s,%s,%s)", (interaction.guild.id, channel.id, None))
-                    await interaction.response.send_message(f"<:Astra_accept:1141303821176422460> Der Ticket-Log ist nun in: {channel.mention} aktiv.", ephemeral=True)
+                    # Upsert: vorhandenen serverweiten Eintrag (panel_key NULL) entfernen und neu anlegen, Status=1
+                    await cur.execute("DELETE FROM ticketlog WHERE guildID=%s AND panel_key IS NULL", (interaction.guild.id,))
+                    await cur.execute(
+                        "INSERT INTO ticketlog (guildID, channelID, status, panel_key) VALUES (%s, %s, %s, NULL)",
+                        (interaction.guild.id, channel.id, 1),
+                    )
+                    await interaction.response.send_message(f"<:Astra_accept:1141303821176422460> Ticket-Log aktiviert in {channel.mention}.", ephemeral=True)
                     return None
                 else:
-                    await cur.execute("DELETE FROM ticketlog WHERE guildID=%s AND panel_key IS NULL", (interaction.guild.id,))
-                    await interaction.response.send_message("<:Astra_accept:1141303821176422460> Der Ticket Log ist nun nicht mehr aktiv.", ephemeral=True)
+                    # Ausschalten: Status=0 setzen und Kanal leeren; wenn kein Eintrag existiert, einen deaktivierten schreiben
+                    await cur.execute(
+                        "UPDATE ticketlog SET status=0, channelID=NULL WHERE guildID=%s AND panel_key IS NULL",
+                        (interaction.guild.id,)
+                    )
+                    if cur.rowcount == 0:
+                        await cur.execute(
+                            "INSERT INTO ticketlog (guildID, channelID, status, panel_key) VALUES (%s, NULL, %s, NULL)",
+                            (interaction.guild.id, 0),
+                        )
+                    await interaction.response.send_message("<:Astra_accept:1141303821176422460> Ticket-Log deaktiviert.", ephemeral=True)
                     return None
 
     # Alias für /ticket anzeigen
@@ -2740,6 +2755,15 @@ class TicketCog(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
         self.autoclose_task.start()
+
+    # Top-Level Slash Command: /ticketlog (Alias zu /ticket log)
+    @app_commands.command(name="ticketlog", description="Ticket-Log hinzufügen/ändern und ein-/ausschalten (Alias zu /ticket log).")
+    @app_commands.describe(argument="Einschalten (mit Kanal) oder Ausschalten.", channel="Log-Kanal (bei Einschalten erforderlich)")
+    @app_commands.checks.has_permissions(manage_channels=True)
+    async def ticketlog_top(self, interaction: discord.Interaction, argument: Literal["Einschalten", "Ausschalten", "Hinzufügen", "Ändern"], channel: Optional[discord.TextChannel] = None):
+        # Delegiere an die Gruppen-Implementierung
+        group = Ticket(self.bot)
+        await group.ticketlog(interaction, argument, channel)
 
     @commands.Cog.listener()
     async def on_ready(self):

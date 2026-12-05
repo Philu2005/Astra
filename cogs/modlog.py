@@ -411,11 +411,11 @@ class modlog(commands.Cog):
 
     @app_commands.command(
         name="modlog",
-        description="Modlog für deinen Server einrichten, anzeigen oder entfernen."
+        description="Modlog hinzufügen/ändern und ein-/ausschalten, oder aktuelle Einstellung anzeigen."
     )
     @app_commands.describe(
-        argument="Aktion: Hinzufügen, Löschen oder Anzeigen",
-        channel="Kanal für Modlog-Einträge (nur bei Hinzufügen erforderlich)"
+        argument="Aktion: Hinzufügen/Einschalten, Löschen/Ausschalten oder Anzeigen",
+        channel="Kanal für Modlog-Einträge (bei Hinzufügen/Einschalten erforderlich)"
     )
     @app_commands.guild_only()
     @app_commands.checks.cooldown(1, 5, key=lambda i: (i.guild_id, i.user.id))
@@ -423,13 +423,19 @@ class modlog(commands.Cog):
     async def modlog(
         self,
         interaction: discord.Interaction,
-        argument: Literal["Hinzufügen", "Löschen", "Anzeigen"],
+        argument: Literal["Hinzufügen", "Einschalten", "Löschen", "Ausschalten", "Anzeigen"],
         channel: discord.TextChannel = None
     ):
         async with self.bot.pool.acquire() as conn:
             async with conn.cursor() as cursor:
-                if argument == "Hinzufügen":
+                if argument in ("Hinzufügen", "Einschalten"):
                     # Upsert: Kanal setzen und Status aktivieren (1)
+                    if channel is None:
+                        await interaction.response.send_message(
+                            "<:Astra_x:1141303954555289600> Bitte wähle einen Kanal für den Modlog.",
+                            ephemeral=True
+                        )
+                        return
                     await cursor.execute(
                         "DELETE FROM modlog WHERE serverID=%s",
                         (interaction.guild.id,)
@@ -446,7 +452,7 @@ class modlog(commands.Cog):
                     )
                     await interaction.response.send_message(embed=embed1)
 
-                elif argument == "Löschen":
+                elif argument in ("Löschen", "Ausschalten"):
                     # Nicht physisch löschen, sondern deaktivieren und Kanal entfernen
                     await cursor.execute(
                         "SELECT channelID, COALESCE(status,1) FROM modlog WHERE serverID = (%s)",
@@ -455,8 +461,13 @@ class modlog(commands.Cog):
                     result = await cursor.fetchone()
 
                     if result is None or (len(result) > 1 and int(result[1]) == 0):
+                        # Wenn kein Eintrag existiert, schreibe deaktivierte Zeile, damit Status sauber persistiert ist
+                        await cursor.execute(
+                            "INSERT INTO modlog (serverID, channelID, status) VALUES (%s, NULL, 0)",
+                            (interaction.guild.id,)
+                        )
                         await interaction.response.send_message(
-                            "<:Astra_x:1141303954555289600> Der Modlog ist bereits deaktiviert.",
+                            "<:Astra_accept:1141303821176422460> Modlog deaktiviert.",
                             ephemeral=True
                         )
                         return
