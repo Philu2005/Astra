@@ -68,5 +68,7 @@ def run_flask(app: Flask, host: str = "127.0.0.1", port: int = 5000):
         )
         return
 
-    logger.info(f"🚀 Interne Flask-API startet auf http://{host}:{port}")
+    # Reduziere Standard-Logausgabe auf der Konsole: nur Fehler anzeigen.
+    # Start-Info als Debug, damit die Konsole nicht zugemüllt wird.
+    logger.debug(f"🚀 Interne Flask-API startet auf http://{host}:{port}")
     serve(app, host=host, port=port)

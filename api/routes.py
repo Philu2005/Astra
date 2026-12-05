@@ -607,7 +607,7 @@ def heartbeat():
         try:
             import os as _os
             _store_id = id(guild_state_store)
-            logger.info(
+            logger.debug(
                 "[Heartbeat] Readiness geändert/erforderlich | pid=%s store_id=%s ready=%s reason=%s last_full_sync_ts=%s age=%.3f max_age=%.3f",
                 _os.getpid(),
                 _store_id,
@@ -657,7 +657,7 @@ def guild_sync():
             _status_meta = guild_state_store.get_sync_status()
             _last_full_sync_ts = _status_meta.get("last_full_sync_ts")
             _dur = time.perf_counter() - _req_start
-            logger.info(
+            logger.debug(
                 "[GuildSync] pid=%s mode=%s in_guilds=%s out_guilds=%s contains(1141116981697859736)=%s store_id=%s last_full_sync_ts=%s duration=%.4fs result=success",
                 _pid,
                 _mode,
