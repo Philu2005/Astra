@@ -60,7 +60,7 @@ class modlog(commands.Cog):
             async with conn.cursor() as cursor:
                 try:
                     await cursor.execute(
-                        "SELECT channelID FROM modlog WHERE serverID = (%s)",
+                        "SELECT channelID, COALESCE(status,1) FROM modlog WHERE serverID = (%s)",
                         (after.guild.id,)
                     )
                 except pymysql.err.OperationalError as e:
@@ -68,7 +68,7 @@ class modlog(commands.Cog):
                     return
 
                 result = await cursor.fetchone()
-                if result is None:
+                if result is None or (len(result) > 1 and int(result[1]) == 0):
                     return
 
                 channel2 = result
@@ -142,11 +142,11 @@ class modlog(commands.Cog):
         async with self.bot.pool.acquire() as conn:
             async with conn.cursor() as cursor:
                 await cursor.execute(
-                    "SELECT channelID FROM modlog WHERE serverID = %s",
+                    "SELECT channelID, COALESCE(status,1) FROM modlog WHERE serverID = %s",
                     (channel.guild.id,)
                 )
                 result = await cursor.fetchone()
-                if not result:
+                if not result or (len(result) > 1 and int(result[1]) == 0):
                     return
 
         modlog_channel = channel.guild.get_channel(int(result[0]))
@@ -179,11 +179,11 @@ class modlog(commands.Cog):
         async with self.bot.pool.acquire() as conn:
             async with conn.cursor() as cursor:
                 await cursor.execute(
-                    "SELECT channelID FROM modlog WHERE serverID = %s",
+                    "SELECT channelID, COALESCE(status,1) FROM modlog WHERE serverID = %s",
                     (channel.guild.id,)
                 )
                 result = await cursor.fetchone()
-                if not result:
+                if not result or (len(result) > 1 and int(result[1]) == 0):
                     return
 
         modlog_channel = channel.guild.get_channel(int(result[0]))
@@ -216,11 +216,11 @@ class modlog(commands.Cog):
         async with self.bot.pool.acquire() as conn:
             async with conn.cursor() as cursor:
                 await cursor.execute(
-                    "SELECT channelID FROM modlog WHERE serverID = %s",
+                    "SELECT channelID, COALESCE(status,1) FROM modlog WHERE serverID = %s",
                     (before.guild.id,)
                 )
                 result = await cursor.fetchone()
-                if not result:
+                if not result or (len(result) > 1 and int(result[1]) == 0):
                     return
 
         channel = before.guild.get_channel(int(result[0]))
@@ -429,98 +429,69 @@ class modlog(commands.Cog):
         async with self.bot.pool.acquire() as conn:
             async with conn.cursor() as cursor:
                 if argument == "Hinzufügen":
+                    # Upsert: Kanal setzen und Status aktivieren (1)
                     await cursor.execute(
-                        "SELECT channelID FROM modlog WHERE serverID = (%s)",
+                        "DELETE FROM modlog WHERE serverID=%s",
                         (interaction.guild.id,)
                     )
-                    server2 = await cursor.fetchone()
-
                     await cursor.execute(
-                        "SELECT serverID FROM modlog WHERE channelID = (%s)",
-                        (channel.id,)
+                        "INSERT INTO modlog (serverID, channelID, status) VALUES (%s, %s, 1)",
+                        (interaction.guild.id, channel.id)
                     )
-                    channel2 = await cursor.fetchone()
 
-                    if server2 is None and channel2 is None:
-                        await cursor.execute(
-                            "INSERT INTO modlog (serverID, channelID) VALUES (%s, %s)",
-                            (interaction.guild.id, channel.id)
-                        )
-
-                        embed1 = discord.Embed(
-                            title="✅ Modlog aktiviert",
-                            description=f"Das Modlog wird ab sofort in {channel.mention} geführt.",
-                            color=get_current_colour()
-                        )
-                        await interaction.response.send_message(embed=embed1)
-
-                    else:
-                        try:
-                            ch = interaction.guild.get_channel(int(server2[0]))
-                        except:
-                            return
-
-                        embed = discord.Embed(
-                            title="ℹ️ Modlog bereits aktiv",
-                            description="Um den Modlog zu ändern, nutze erneut `/modlog`.",
-                            color=discord.Color.red()
-                        )
-                        embed.add_field(name="Aktueller Kanal", value=ch, inline=False)
-                        await interaction.response.send_message(embed=embed)
+                    embed1 = discord.Embed(
+                        title="✅ Modlog aktiviert",
+                        description=f"Das Modlog wird ab sofort in {channel.mention} geführt.",
+                        color=get_current_colour()
+                    )
+                    await interaction.response.send_message(embed=embed1)
 
                 elif argument == "Löschen":
+                    # Nicht physisch löschen, sondern deaktivieren und Kanal entfernen
                     await cursor.execute(
-                        "SELECT channelID FROM modlog WHERE serverID = (%s)",
+                        "SELECT channelID, COALESCE(status,1) FROM modlog WHERE serverID = (%s)",
                         (interaction.guild.id,)
                     )
                     result = await cursor.fetchone()
 
-                    if result is None:
+                    if result is None or (len(result) > 1 and int(result[1]) == 0):
                         await interaction.response.send_message(
-                            "<:Astra_accept:1141303821176422460> Das Modlog-System wurde gelöscht.",
+                            "<:Astra_x:1141303954555289600> Der Modlog ist bereits deaktiviert.",
                             ephemeral=True
                         )
+                        return
 
-                    if result is not None:
-                        channelID = result
-                        if (channel.id,) == channelID:
-                            await cursor.execute(
-                                "DELETE FROM modlog WHERE channelID = (%s) AND serverID = (%s)",
-                                (channel.id, interaction.guild.id)
-                            )
-                            await interaction.response.send_message(
-                                "<:Astra_accept:1141303821176422460> Das Modlog-System wurde gelöscht.",
-                                ephemeral=True
-                            )
-                        else:
-                            await interaction.response.send_message(
-                                "<:Astra_x:1141303954555289600> Der Modlog ist bereits deaktiviert.",
-                                ephemeral=True
-                            )
-                            return
+                    await cursor.execute(
+                        "UPDATE modlog SET status=0, channelID=NULL WHERE serverID=%s",
+                        (interaction.guild.id,)
+                    )
+                    await interaction.response.send_message(
+                        "<:Astra_accept:1141303821176422460> Modlog deaktiviert.",
+                        ephemeral=True
+                    )
 
                 elif argument == "Anzeigen":
                     await cursor.execute(
-                        "SELECT channelID FROM modlog WHERE serverID = (%s)",
+                        "SELECT channelID, COALESCE(status,1) FROM modlog WHERE serverID = (%s)",
                         (interaction.guild.id,)
                     )
                     result = await cursor.fetchone()
 
-                    if not result:
+                    if not result or (len(result) > 1 and int(result[1]) == 0):
                         await interaction.response.send_message(
                             "<:Astra_x:1141303954555289600> Der Modlog ist derzeit deaktiviert.",
                             ephemeral=True
                         )
+                        return
 
-                    if result:
-                        channelID = result[0]
-                        guild = interaction.guild
-                        channelid = guild.get_channel(channelID)
+                    channelID = result[0]
+                    guild = interaction.guild
+                    channelid = guild.get_channel(channelID) if channelID else None
 
-                        await interaction.response.send_message(
-                            f"📋 Der Modlog-Kanal ist aktuell {channelid.mention}",
-                            ephemeral=True
-                        )
+                    await interaction.response.send_message(
+                        f"📋 Der Modlog-Kanal ist aktuell {channelid.mention if channelid else '—'}",
+                        ephemeral=True
+                    )
 
 
 async def setup(bot: commands.Bot) -> None:

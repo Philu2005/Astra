@@ -1323,9 +1323,9 @@ class ConfigCenterView(ui.LayoutView):
         try:
             async with self.bot.pool.acquire() as conn:  # type: ignore[attr-defined]
                 async with conn.cursor() as cur:
-                    await cur.execute("SELECT channelID FROM ticketlog WHERE guildID=%s", (self.guild.id,))
+                    await cur.execute("SELECT channelID, COALESCE(status,1) FROM ticketlog WHERE guildID=%s", (self.guild.id,))
                     row = await cur.fetchone()
-                    self._log_channel_id = int(row[0]) if row and row[0] else None
+                    self._log_channel_id = int(row[0]) if row and row[0] and (len(row)==1 or int(row[1])==1) else None
             # Serverweite Ticket-Einstellungen (autoclose, reopen, reminder, ping-throttle)
             self._guild_cfg = await get_guild_config(self.bot.pool, self.guild.id)  # type: ignore[attr-defined]
         except Exception:
@@ -2084,9 +2084,9 @@ class PanelOverviewView(ui.LayoutView):
             self._guild_cfg = await get_guild_config(self.bot.pool, self.guild.id) # type: ignore[attr-defined]
             async with self.bot.pool.acquire() as conn: # type: ignore[attr-defined]
                 async with conn.cursor() as cur:
-                    await cur.execute("SELECT channelID FROM ticketlog WHERE guildID=%s AND panel_key IS NULL", (self.guild.id,))
+                    await cur.execute("SELECT channelID, COALESCE(status,1) FROM ticketlog WHERE guildID=%s AND panel_key IS NULL", (self.guild.id,))
                     row = await cur.fetchone()
-                    self._log_channel_id = int(row[0]) if row and row[0] else None
+                    self._log_channel_id = int(row[0]) if row and row[0] and (len(row)==1 or int(row[1])==1) else None
         except Exception:
             self._guild_cfg = {}
             self._log_channel_id = None
@@ -2335,8 +2335,8 @@ class TicketButtons(discord.ui.View):
                             (inter.user.id, channel.id),
                         )
 
-                        # Log-Kanal holen (kann None sein)
-                        await cur.execute("SELECT channelID FROM ticketlog WHERE guildID=%s", (guild.id,))
+                        # Log-Kanal holen (kann None sein) inkl. Status
+                        await cur.execute("SELECT channelID, COALESCE(status,1) FROM ticketlog WHERE guildID=%s", (guild.id,))
                         logrow = await cur.fetchone()
 
                 opener = guild.get_member(int(opened_id)) or interaction.client.get_user(int(opened_id))
@@ -2412,7 +2412,7 @@ class TicketButtons(discord.ui.View):
                 txt_bytes = io.BytesIO(txt_buf.getvalue().encode("utf-8"))
 
                 # ---------------- Log-Embed (ohne „Thema“-Feld) + Reopen ----------------
-                if logrow:
+                if logrow and (len(logrow) == 1 or int(logrow[1]) == 1) and logrow[0]:
                     log_channel = inter.client.get_channel(int(logrow[0]))
                     emb = mk_embed(
                         title="Ticket geschlossen",

@@ -424,18 +424,30 @@ async def remove_blacklist_words(pool, guild_id: int, words: Iterable[str]) -> i
 # -----------------------------
 
 
-async def get_modlog_channel(pool, guild_id: int) -> int | None:
+async def get_modlog_config(pool, guild_id: int) -> dict:
+    """Lädt Modlog-Konfiguration.
+
+    Rückgabe:
+      { 'channel_id': int|None, 'status': int }  # status: 0/1
+    """
     async with pool.acquire() as conn:
         async with conn.cursor() as cur:
+            # status seit Dezember 2026: Falls Spalte fehlt/NULL, als 1 interpretieren
             await cur.execute(
-                "SELECT channelID FROM modlog WHERE serverID=%s LIMIT 1",
+                "SELECT channelID, COALESCE(status, 1) FROM modlog WHERE serverID=%s LIMIT 1",
                 (guild_id,),
             )
             row = await cur.fetchone()
-            return int(row[0]) if row and row[0] is not None else None
+            if not row:
+                return {"channel_id": None, "status": 1}
+            ch_id = int(row[0]) if row[0] is not None else None
+            status = int(row[1]) if row[1] is not None else 1
+            return {"channel_id": ch_id, "status":  status}
 
 
-async def set_modlog_channel(pool, guild_id: int, channel_id: int | None) -> None:
+async def set_modlog_config(pool, guild_id: int, channel_id: int | None, status: int | None = None) -> None:
+    """Speichert Modlog-Konfiguration. Überschreibt komplette Zeile (DELETE+INSERT)."""
+    st = 1 if status is None else (1 if int(status) != 0 else 0)
     async with pool.acquire() as conn:
         async with conn.cursor() as cur:
             try:
@@ -443,8 +455,15 @@ async def set_modlog_channel(pool, guild_id: int, channel_id: int | None) -> Non
                 await cur.execute("DELETE FROM modlog WHERE serverID=%s", (guild_id,))
                 if channel_id is not None:
                     await cur.execute(
-                        "INSERT INTO modlog (serverID, channelID) VALUES (%s, %s)",
-                        (guild_id, channel_id),
+                        "INSERT INTO modlog (serverID, channelID, status) VALUES (%s, %s, %s)",
+                        (guild_id, channel_id, st),
+                    )
+                else:
+                    # Wenn kein Channel gesetzt, aber Status explizit 0/1 übergeben wurde,
+                    # legen wir dennoch einen Eintrag an, damit das Flag greift.
+                    await cur.execute(
+                        "INSERT INTO modlog (serverID, channelID, status) VALUES (%s, NULL, %s)",
+                        (guild_id, st),
                     )
                 await conn.commit()
             except Exception:
@@ -453,3 +472,11 @@ async def set_modlog_channel(pool, guild_id: int, channel_id: int | None) -> Non
                 except Exception:
                     pass
                 raise
+
+# Rückwärtskompatible Wrapper
+async def get_modlog_channel(pool, guild_id: int) -> int | None:
+    cfg = await get_modlog_config(pool, guild_id)
+    return cfg.get("channel_id")
+
+async def set_modlog_channel(pool, guild_id: int, channel_id: int | None) -> None:
+    await set_modlog_config(pool, guild_id, channel_id, None)

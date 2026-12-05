@@ -83,12 +83,12 @@ class ProfanityReviewView(discord.ui.View):
                 # 2. Modlog über Warnung (nicht Automod-Eskalation selbst)
                 log_channel = None
                 await cursor.execute(
-                    "SELECT channelID FROM modlog WHERE serverID=%s",
+                    "SELECT channelID, COALESCE(status,1) FROM modlog WHERE serverID=%s",
                     (interaction.guild.id,)
                 )
                 modlog_row = await cursor.fetchone()
-                if modlog_row:
-                    log_channel = interaction.guild.get_channel(int(modlog_row[0]))
+                if modlog_row and (len(modlog_row) == 1 or int(modlog_row[1]) == 1):
+                    log_channel = interaction.guild.get_channel(int(modlog_row[0])) if modlog_row[0] else None
                     if log_channel:
                         log_embed = discord.Embed(
                             colour=discord.Colour.orange(),
@@ -1093,12 +1093,12 @@ class AutomodConfigView(discord.ui.LayoutView):
                 async with self.bot.pool.acquire() as conn:
                     async with conn.cursor() as cursor:
                         await cursor.execute(
-                            "SELECT channelID FROM modlog WHERE serverID = %s",
+                            "SELECT channelID, COALESCE(status,1) FROM modlog WHERE serverID = %s",
                             (self.guild.id,)
                         )
                         result = await cursor.fetchone()
 
-                        if not result:
+                        if (not result) or (len(result) > 1 and int(result[1]) == 0) or (result[0] is None):
                             embed = discord.Embed(
                                 title="<:Astra_x:1141303954555289600> Modlog benötigt",
                                 description=(

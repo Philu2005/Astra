@@ -28,8 +28,8 @@ from api.moderation_services import (
     delete_guild_warns as svc_delete_guild_warns,
     load_automod_config as svc_load_automod,
     save_automod_config as svc_save_automod,
-    get_modlog_channel as svc_get_modlog,
-    set_modlog_channel as svc_set_modlog,
+    get_modlog_config as svc_get_modlog_cfg,
+    set_modlog_config as svc_set_modlog_cfg,
     get_blacklist as svc_get_blacklist,
     set_blacklist_status as svc_set_blacklist_status,
     add_blacklist_words as svc_add_blacklist_words,
@@ -1589,11 +1589,11 @@ def get_modlog(guild_id: int):
         return jsonify(success=False, error="Service temporarily unavailable"), 503
 
     try:
-        channel_id = api_db.run_coro(svc_get_modlog(pool, guild_id), timeout=5.0)
+        cfg = api_db.run_coro(svc_get_modlog_cfg(pool, guild_id), timeout=5.0)
     except Exception:
         return jsonify(success=False, error="Failed to load modlog config"), 500
 
-    return jsonify(success=True, channelId=(str(channel_id) if channel_id else None)), 200
+    return jsonify(success=True, channelId=(str(cfg.get("channel_id")) if cfg.get("channel_id") else None), status=int(cfg.get("status", 1))), 200
 
 
 @api_bp.route("/moderation/modlog/<int:guild_id>", methods=["PUT"]) 
@@ -1626,6 +1626,15 @@ def put_modlog(guild_id: int):
     except Exception:
         return jsonify(success=False, error="Invalid channel_id"), 400
 
+    # Optional: status-Flag (0/1)
+    raw_status = payload.get("status")
+    status_flag: int | None = None
+    if raw_status is not None:
+        try:
+            status_flag = 1 if int(raw_status) != 0 else 0
+        except Exception:
+            return jsonify(success=False, error="Invalid status"), 400
+
     # Validierung: Falls Kanalliste im Snapshot vorhanden ist, prüfen, ob Kanal zur Guild gehört
     channels = guild.get("channels") if isinstance(guild, dict) else []
     if channel_id is not None and isinstance(channels, list) and channels:
@@ -1638,7 +1647,7 @@ def put_modlog(guild_id: int):
         return jsonify(success=False, error="Service temporarily unavailable"), 503
 
     try:
-        api_db.run_coro(svc_set_modlog(pool, guild_id, channel_id), timeout=5.0)
+        api_db.run_coro(svc_set_modlog_cfg(pool, guild_id, channel_id, status_flag), timeout=5.0)
     except Exception:
         return jsonify(success=False, error="Failed to save modlog config"), 500
 
@@ -3831,15 +3840,19 @@ def get_ticket_status(guild_id: int):
     return jsonify(success=True, count=len(tickets), open_tickets=tickets), 200
 
 
-async def _get_ticketlog_channel_async(pool, guild_id: int):
+async def _get_ticketlog_config_async(pool, guild_id: int) -> dict:
     async with pool.acquire() as conn:
         async with conn.cursor() as cur:
-            await cur.execute("SELECT channelID FROM ticketlog WHERE guildID=%s AND panel_key IS NULL", (guild_id,))
+            await cur.execute("SELECT channelID, COALESCE(status, 1) FROM ticketlog WHERE guildID=%s AND panel_key IS NULL",
+                              (guild_id,))
             row = await cur.fetchone()
-            return int(row[0]) if row and row[0] is not None else None
+            if not row:
+                return {"channel_id": None, "status": 1}
+            return {"channel_id": (int(row[0]) if row[0] is not None else None), "status": int(row[1]) if row[1] is not None else 1}
 
 
-async def _set_ticketlog_channel_async(pool, guild_id: int, channel_id: int | None):
+async def _set_ticketlog_config_async(pool, guild_id: int, channel_id: int | None, status: int | None = None):
+    st = 1 if status is None else (1 if int(status) != 0 else 0)
     async with pool.acquire() as conn:
         await conn.begin()
         try:
@@ -3847,7 +3860,9 @@ async def _set_ticketlog_channel_async(pool, guild_id: int, channel_id: int | No
                 # Da kein Unique Key/Index existiert, nutzen wir DELETE + INSERT für panel_key IS NULL
                 await cur.execute("DELETE FROM ticketlog WHERE guildID=%s AND panel_key IS NULL", (guild_id,))
                 if channel_id is not None:
-                    await cur.execute("INSERT INTO ticketlog (guildID, channelID, panel_key) VALUES (%s, %s, NULL)", (guild_id, channel_id))
+                    await cur.execute("INSERT INTO ticketlog (guildID, channelID, status, panel_key) VALUES (%s, %s, %s, NULL)", (guild_id, channel_id, st))
+                else:
+                    await cur.execute("INSERT INTO ticketlog (guildID, channelID, status, panel_key) VALUES (%s, NULL, %s, NULL)", (guild_id, st))
             await conn.commit()
         except Exception:
             await conn.rollback()
@@ -3879,12 +3894,12 @@ def get_ticketlog(guild_id: int):
         return _api_error(503, "service_unavailable", "Service temporarily unavailable")
 
     try:
-        ch_id = api_db.run_coro(_get_ticketlog_channel_async(pool, guild_id), timeout=5.0)
+        cfg = api_db.run_coro(_get_ticketlog_config_async(pool, guild_id), timeout=5.0)
     except Exception:
         logger.exception("Failed to load ticketlog")
         return _api_error(500, "load_failed", "Failed to load ticket log")
 
-    return jsonify(success=True, channelId=(str(ch_id) if ch_id else None)), 200
+    return jsonify(success=True, channelId=(str(cfg.get("channel_id")) if cfg.get("channel_id") else None), status=int(cfg.get("status", 1))), 200
 
 
 @api_bp.route("/tickets/log/<int:guild_id>", methods=["PUT"]) 
@@ -3917,6 +3932,15 @@ def put_ticketlog(guild_id: int):
     except Exception:
         return _api_error(400, "invalid_channel_id", "Invalid channel_id")
 
+    # Optional: status
+    raw_status = payload.get("status")
+    status_flag: int | None = None
+    if raw_status is not None:
+        try:
+            status_flag = 1 if int(raw_status) != 0 else 0
+        except Exception:
+            return _api_error(400, "invalid_status", "Invalid status")
+
     # Ggf. verifizieren, dass Kanal zur Guild gehört (falls im Snapshot enthalten)
     channels = guild.get("channels") if isinstance(guild, dict) else []
     if channel_id is not None and isinstance(channels, list) and channels:
@@ -3929,7 +3953,7 @@ def put_ticketlog(guild_id: int):
         return _api_error(503, "service_unavailable", "Service temporarily unavailable")
 
     try:
-        api_db.run_coro(_set_ticketlog_channel_async(pool, guild_id, channel_id), timeout=5.0)
+        api_db.run_coro(_set_ticketlog_config_async(pool, guild_id, channel_id, status_flag), timeout=5.0)
     except Exception:
         logger.exception("Failed to save ticketlog")
         return _api_error(500, "save_failed", "Failed to save ticket log")
@@ -3963,7 +3987,7 @@ def delete_ticketlog(guild_id: int):
         return _api_error(503, "service_unavailable", "Service temporarily unavailable")
 
     try:
-        api_db.run_coro(_set_ticketlog_channel_async(pool, guild_id, None), timeout=5.0)
+        api_db.run_coro(_set_ticketlog_config_async(pool, guild_id, None, None), timeout=5.0)
     except Exception:
         logger.exception("Failed to delete ticketlog")
         return _api_error(500, "delete_failed", "Failed to delete ticket log")
@@ -3997,7 +4021,7 @@ def delete_modlog(guild_id: int):
         return jsonify(success=False, error="Service temporarily unavailable"), 503
 
     try:
-        api_db.run_coro(svc_set_modlog(pool, guild_id, None), timeout=5.0)
+        api_db.run_coro(svc_set_modlog_cfg(pool, guild_id, None, None), timeout=5.0)
     except Exception:
         return jsonify(success=False, error="Failed to delete modlog config"), 500
 
