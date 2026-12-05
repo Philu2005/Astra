@@ -57,6 +57,11 @@ from api.personalization_services import (
 )
 from api.upload_utils import safe_save_guild_image, safe_delete_file, MAX_IMAGE_BYTES, ALLOWED_IMG_TYPES
 
+
+# =============================
+#   Guild-Mitgliedschaft (intern)
+# =============================
+
 logger = logging.getLogger("astra.api.routes")
 
 # Interner Zustand für Heartbeat-Logging (Zustandswechsel/Rate-Limit)
@@ -209,6 +214,38 @@ def _api_error(http_status: int, code: str, message: str | None = None):
     if message:
         payload["error"] = message
     return jsonify(payload), http_status
+
+
+def _membership_data_state() -> tuple[bool, str, dict]:
+    """Bewertet, ob der Guild-Snapshot verfügbar und frisch ist.
+
+    Returns (available, reason, meta)
+    - available: True, wenn ein vollständiger Snapshot vorhanden und nicht veraltet ist
+    - reason: "ok" | "snapshot_missing" | "snapshot_stale"
+    - meta: { last_full_sync_ts, age, max_age }
+    """
+    status = guild_state_store.get_sync_status()
+    full_sync_ts = status.get("last_full_sync_ts")
+    max_age = float(current_app.config.get("GUILD_SNAPSHOT_STALE_AFTER_SECONDS", 120))
+    now = time.time()
+    if full_sync_ts is None:
+        return False, "snapshot_missing", {
+            "last_full_sync_ts": None,
+            "age": None,
+            "max_age": max_age,
+        }
+    age = now - float(full_sync_ts)
+    if age > max_age:
+        return False, "snapshot_stale", {
+            "last_full_sync_ts": full_sync_ts,
+            "age": age,
+            "max_age": max_age,
+        }
+    return True, "ok", {
+        "last_full_sync_ts": full_sync_ts,
+        "age": age,
+        "max_age": max_age,
+    }
 
 
 # =============================
@@ -460,6 +497,75 @@ def diagnostics_guild_state():
             and (time.time() - full_sync_ts) <= max_age
         ),
     }), 200
+
+
+@api_bp.route("/internal/guild-membership", methods=["GET"])
+@require_service_auth
+def get_guild_membership():
+    """
+    Liefert den aktuellen Astra‑Mitgliedschaftsstatus.
+
+    Zwei Modi:
+    - Ohne Parameter: komplette Liste der Guild‑IDs, auf denen Astra installiert ist.
+    - Mit Parametern guild_id=... (mehrfach möglich) oder ids=1,2,3:
+      liefert pro Guild eine der Antworten: installed | not_installed | unknown.
+
+    Regeln:
+    - unknown, wenn kein vollständiger Snapshot vorliegt oder dieser veraltet ist.
+    - not_installed nur, wenn ein frischer vollständiger Snapshot vorliegt UND die Guild nicht im Cache ist.
+    - installed, wenn ein frischer vollständiger Snapshot vorliegt UND die Guild im Cache ist.
+    """
+    available, reason, meta = _membership_data_state()
+
+    # IDs aus Query parsen (guild_id mehrfach oder ids kommasepariert)
+    raw_ids = request.args.getlist("guild_id")
+    ids_param = request.args.get("ids")
+    if ids_param:
+        raw_ids.extend([p for p in ids_param.split(",") if p.strip()])
+
+    # Wenn keine IDs angefragt wurden → komplette Liste zurückgeben
+    cache = get_guild_cache()
+    status = guild_state_store.get_sync_status()
+
+    if not raw_ids:
+        guild_ids = list(cache.keys()) if available else []
+        # Konsistenter Output mit Metadaten
+        return jsonify(
+            success=True,
+            status=("available" if available else "unknown"),
+            count=len(guild_ids),
+            guild_ids=guild_ids,
+            last_full_sync_ts=meta.get("last_full_sync_ts"),
+            last_successful_sync_at=status.get("last_successful_sync_at"),
+            age_seconds=meta.get("age"),
+            max_age_seconds=meta.get("max_age"),
+        ), 200
+
+    # Validierung eingehender IDs
+    ids: list[int] = []
+    for rid in raw_ids:
+        parsed = validate_user_id(rid)
+        if parsed is None:
+            return _api_error(400, "invalid_guild_id", f"Invalid guild_id: {rid}")
+        ids.append(parsed)
+
+    memberships: dict[str, str] = {}
+    if not available:
+        for gid in ids:
+            memberships[str(gid)] = "unknown"
+    else:
+        for gid in ids:
+            memberships[str(gid)] = "installed" if gid in cache else "not_installed"
+
+    return jsonify(
+        success=True,
+        status=("available" if available else "unknown"),
+        memberships=memberships,
+        last_full_sync_ts=meta.get("last_full_sync_ts"),
+        last_successful_sync_at=status.get("last_successful_sync_at"),
+        age_seconds=meta.get("age"),
+        max_age_seconds=meta.get("max_age"),
+    ), 200
 
 @api_bp.route("/heartbeat", methods=["POST"])
 @require_service_auth
