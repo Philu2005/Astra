@@ -52,6 +52,8 @@ def permissions_summary(guild_id: int):
     resp, err = compute_summary(guild_id)
     if err == "upstream_unavailable":
         return _error(424, "upstream_unavailable")
+    if err == "permission_data_inconsistent":
+        return _error(424, "permission_data_inconsistent")
     if resp is None:
         return _error(404, "not_found")
     # Serialisieren
@@ -74,6 +76,8 @@ def permissions_details(guild_id: int):
         return _error(http or 400, "bad_request")
     if err == "upstream_unavailable":
         return _error(http or 424, "upstream_unavailable")
+    if err == "permission_data_inconsistent":
+        return _error(http or 424, "permission_data_inconsistent")
     if resp is None:
         return _error(404, "not_found")
 

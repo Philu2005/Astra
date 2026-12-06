@@ -57,11 +57,21 @@ def _aggregate_bot_role_bits(guild: Dict[str, Any]) -> Tuple[int | None, Dict[st
                     everyone_id = rid
                     break
 
+    # Zu berücksichtigende Rollen-IDs: @everyone + alle Bot-Rollen (ohne Duplikate)
     considered_role_ids: list[str] = []
+    seen: set[str] = set()
     if everyone_id:
         considered_role_ids.append(everyone_id)
-    # Nur tatsächliche Bot-Rollen hinzufügen
-    considered_role_ids.extend([str(rid) for rid in me_roles if rid is not None])
+        seen.add(everyone_id)
+    # Nur tatsächliche Bot-Rollen hinzufügen; @everyone doppelt vermeiden
+    for rid in me_roles:
+        if rid is None:
+            continue
+        srid = str(rid)
+        if srid in seen:
+            continue
+        considered_role_ids.append(srid)
+        seen.add(srid)
 
     # Map: RolleID -> permissions_value (int)
     by_id: Dict[str, int] = {}
@@ -116,8 +126,8 @@ def compute_summary(guild_id: int) -> Tuple[SummaryResponse | None, str | None]:
     if me_bits_ok:
         me_bits = int(me.get("permissions", 0))
         if me_bits != bot_perms_bits:
-            # Wir überschreiben nicht; Hinweis als Issue hinzufügen (diagnostisch)
-            overall_issues.append("validation_discrepancy:me_permissions")
+            # Inkonsistente Datenlage → klarer Zustand, keine Fortsetzung der Modulprüfung
+            return None, "permission_data_inconsistent"
 
     has_admin = bool(bot_perms_bits & (1 << 3))  # Discord ADMINISTRATOR = 1<<3
 
@@ -233,6 +243,11 @@ def compute_details(guild_id: int, module_id: str) -> Tuple[DetailsResponse | No
     agg_bits, _ = _aggregate_bot_role_bits(guild)
     if agg_bits is None:
         return None, "upstream_unavailable", 424
+    # Konsistenzprüfung gegen gemeldete me.permissions
+    me = (guild.get("me") if isinstance(guild, dict) else None)
+    me_bits_ok = isinstance(me, dict) and isinstance(me.get("permissions"), int)
+    if me_bits_ok and int(me.get("permissions", 0)) != int(agg_bits):
+        return None, "permission_data_inconsistent", 424
     bot_perms_bits = int(agg_bits)
     has_admin = bool(bot_perms_bits & (1 << 3))
 

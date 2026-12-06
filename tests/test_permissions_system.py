@@ -80,7 +80,7 @@ class PermissionsSystemTests(unittest.TestCase):
         r = self.client.get(f"/api/servers/{gid}/permissions/summary", headers=self.auth)
         self.assertEqual(r.status_code, 424)
 
-    def test_role_aggregation_used_even_if_me_permissions_differs(self):
+    def test_mismatch_between_aggregation_and_me_permissions_returns_424(self):
         gid = 31415926
         ADMIN = 1 << 3
         guild = self._guild_with_admin(gid)
@@ -88,10 +88,8 @@ class PermissionsSystemTests(unittest.TestCase):
         guild["me"]["permissions"] = 0
         self._post_full_sync([guild])
         r = self.client.get(f"/api/servers/{gid}/permissions/summary?force=1", headers=self.auth)
-        self.assertEqual(r.status_code, 200)
-        data = r.get_json()
-        self.assertEqual(data["overall"]["status"], "ok")
-        self.assertIn("validation_discrepancy:me_permissions", data["overall"].get("issues", []))
+        self.assertEqual(r.status_code, 424)
+        self.assertEqual(r.get_json().get("error"), "permission_data_inconsistent")
 
     def test_multiple_roles_additive_permissions(self):
         gid = 27182818
@@ -122,6 +120,72 @@ class PermissionsSystemTests(unittest.TestCase):
         r2 = self.client.get(f"/api/servers/{gid}/permissions/details?module=tickets", headers=self.auth)
         self.assertEqual(r2.status_code, 200)
         self.assertEqual(r2.get_json()["status"], "ok")
+
+    def test_everyone_only_for_tickets(self):
+        gid = 333333
+        VIEW_CHANNEL = 1 << 10
+        SEND_MESSAGES = 1 << 11
+        everyone_bits = VIEW_CHANNEL | SEND_MESSAGES
+        guild = {
+            "id": str(gid),
+            "name": "GuildEveryone",
+            "owner_id": "1",
+            "member_count": 1,
+            "channels": [],
+            "roles": [
+                {"id": str(gid), "name": "@everyone", "position": 0, "permissions": {"administrator": False, "manage_guild": False}, "permissions_value": everyone_bits},
+            ],
+            "members": [],
+            "me": {"id": "bot", "roles": [str(gid)], "permissions": int(everyone_bits)},
+        }
+        self._post_full_sync([guild])
+        r = self.client.get(f"/api/servers/{gid}/permissions/details?module=tickets", headers=self.auth)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.get_json()["status"], "ok")
+
+    def test_everyone_in_me_roles_not_double_counted(self):
+        gid = 444444
+        VIEW_CHANNEL = 1 << 10
+        SEND_MESSAGES = 1 << 11
+        guild = {
+            "id": str(gid),
+            "name": "GuildNoDouble",
+            "owner_id": "1",
+            "member_count": 1,
+            "channels": [],
+            "roles": [
+                {"id": str(gid), "name": "@everyone", "position": 0, "permissions": {"administrator": False, "manage_guild": False}, "permissions_value": VIEW_CHANNEL},
+                {"id": "x1", "name": "BotTalk", "position": 1, "permissions": {"administrator": False, "manage_guild": False}, "permissions_value": SEND_MESSAGES},
+            ],
+            "members": [],
+            "me": {"id": "bot", "roles": [str(gid), "x1"], "permissions": int(VIEW_CHANNEL | SEND_MESSAGES)},
+        }
+        self._post_full_sync([guild])
+        r = self.client.get(f"/api/servers/{gid}/permissions/details?module=tickets", headers=self.auth)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.get_json()["status"], "ok")
+
+    def test_roles_of_others_are_ignored(self):
+        gid = 555555
+        MANAGE_ROLES = 1 << 28
+        # Starke Rolle existiert, ist aber NICHT im me.roles enthalten → darf nicht zählen
+        guild = {
+            "id": str(gid),
+            "name": "GuildIgnoreOthers",
+            "owner_id": "1",
+            "member_count": 1,
+            "channels": [],
+            "roles": [
+                {"id": str(gid), "name": "@everyone", "position": 0, "permissions": {"administrator": False, "manage_guild": False}, "permissions_value": 0},
+                {"id": "999", "name": "Power", "position": 5, "permissions": {"administrator": False, "manage_guild": False}, "permissions_value": MANAGE_ROLES},
+            ],
+            "members": [],
+            "me": {"id": "bot", "roles": [str(gid)], "permissions": 0},
+        }
+        self._post_full_sync([guild])
+        r = self.client.get(f"/api/servers/{gid}/permissions/details?module=roles", headers=self.auth)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.get_json()["status"], "error")
 
 
 if __name__ == "__main__":
