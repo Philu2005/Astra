@@ -13,8 +13,6 @@ class ModuleRequirement:
     module: ModuleId
     required: list[PermissionKey] = field(default_factory=list)
     optional: list[PermissionKey] = field(default_factory=list)
-    intents: list[str] = field(default_factory=list)
-    oauth_scopes: list[str] = field(default_factory=lambda: ["bot", "applications.commands"])
     explanations: dict[str, str] = field(default_factory=dict)
     recommendations: dict[str, dict] = field(default_factory=dict)  # key -> {reason, impact}
     relevant_channels: list[str] = field(default_factory=list)
@@ -39,7 +37,7 @@ class SummaryResponse:
 @dataclass
 class CheckItem:
     key: PermissionKey
-    type: Literal["permission", "intent", "scope"]
+    type: Literal["permission"]
     required: Literal["required", "optional"]
     present: bool
     source: Literal["bot_role", "guild", "channel_overwrite", "unknown"]

@@ -3,7 +3,6 @@ from datetime import datetime, timezone
 from typing import Tuple, Dict, Any
 
 from api.guild_state import guild_state_store
-from utils.bot_bridge import get_bot_instance
 from .config import get_module_config, MODULES
 from .schemas import SummaryItem, SummaryResponse, DetailsResponse, CheckItem
 
@@ -33,8 +32,11 @@ def compute_summary(guild_id: int) -> Tuple[SummaryResponse | None, str | None]:
     overall_issues: list[str] = []
 
     # Minimale echte Logik: Wenn Bot Admin hat, gelten alle Permissions als vorhanden
-    me = (guild.get("me") if isinstance(guild, dict) else None) or {}
-    bot_perms_bits = int(me.get("permissions", 0)) if isinstance(me.get("permissions", 0), int) else int(me.get("permissions", 0) or 0)
+    me = (guild.get("me") if isinstance(guild, dict) else None)
+    if not me or not isinstance(me.get("permissions"), int):
+        # Unvollständiger Snapshot – nicht fälschlich als fehlende Rechte ausgeben
+        return None, "upstream_unavailable"
+    bot_perms_bits = int(me.get("permissions", 0))
     has_admin = bool(bot_perms_bits & (1 << 3))  # Discord ADMINISTRATOR = 1<<3
 
     for module_id, cfg in MODULES.items():
@@ -147,8 +149,10 @@ def compute_details(guild_id: int, module_id: str) -> Tuple[DetailsResponse | No
     if not guild or not meta.get("last_full_sync_ts"):
         return None, "upstream_unavailable", 424
 
-    me = (guild.get("me") if isinstance(guild, dict) else None) or {}
-    bot_perms_bits = int(me.get("permissions", 0)) if isinstance(me.get("permissions", 0), int) else int(me.get("permissions", 0) or 0)
+    me = (guild.get("me") if isinstance(guild, dict) else None)
+    if not me or not isinstance(me.get("permissions"), int):
+        return None, "upstream_unavailable", 424
+    bot_perms_bits = int(me.get("permissions", 0))
     has_admin = bool(bot_perms_bits & (1 << 3))
 
     checks: list[CheckItem] = []
@@ -182,58 +186,10 @@ def compute_details(guild_id: int, module_id: str) -> Tuple[DetailsResponse | No
             )
         )
 
-    # Gateway-Intents prüfen (nur wenn verlässlich ermittelbar)
-    intents_map = {
-        "GUILDS": "guilds",
-        "GUILD_MEMBERS": "members",
-        "GUILD_MESSAGES": "guild_messages",
-        "GUILD_VOICE_STATES": "voice_states",
-    }
-    bot = get_bot_instance()
-    bot_intents = None
-    try:
-        bot_intents = getattr(getattr(bot, "intents", None), "__dict__", None)
-    except Exception:
-        bot_intents = None
-    for intent_key in (cfg.intents or []):
-        present = False
-        src = "unknown"
-        if bot_intents is not None:
-            attr = intents_map.get(intent_key)
-            if attr is not None:
-                val = getattr(getattr(bot, "intents", None), attr, None)
-                present = bool(val)
-                # Quelle ist hier unbekannt/konservativ, da Intents nicht von Guild-Rechten abhängen
-                src = "unknown"
-        # Nur als fehlend markieren, wenn wir sicher wissen, dass es fehlt
-        checks.append(
-            CheckItem(
-                key=intent_key,
-                type="intent",
-                required="required",
-                present=present,
-                source=src,
-                explanation=f"Bot-Gateway-Intent erforderlich: {intent_key}",
-            )
-        )
-
     if missing_required:
         status = "error"
     else:
         status = "warning" if any(not c.present and c.required == "optional" for c in checks) else "ok"
-
-    # Scopes: aktuell nicht zuverlässig feststellbar -> nicht als fehlend markieren
-    for scope in (cfg.oauth_scopes or []):
-        checks.append(
-            CheckItem(
-                key=scope,
-                type="scope",
-                required="required",
-                present=True,  # konservativ nicht als fehlend melden
-                source="unknown",
-                explanation=f"Erforderlicher OAuth-Scope: {scope}",
-            )
-        )
 
     recs = []
     for k, v in (cfg.recommendations or {}).items():
@@ -247,11 +203,13 @@ def compute_details(guild_id: int, module_id: str) -> Tuple[DetailsResponse | No
         status=status,
         checks=checks,
         recommendations=recs,
-        affectedResources=_compute_channel_affects(guild, cfg, bot_perms_bits) if isinstance(guild, dict) else [],
+        affectedResources=(
+            [] if has_admin else (_compute_channel_affects(guild, cfg, bot_perms_bits) if isinstance(guild, dict) else [])
+        ),
     )
-    # Rollenhierarchie-Prüfung (sofern Positionsdaten vorhanden)
+    # Rollenhierarchie-Prüfung (sofern Positionsdaten vorhanden). Administrator umgeht HIERARCHIE NICHT.
     try:
-        if (not has_admin) and ("MANAGE_ROLES" in (cfg.required or [])) and isinstance(guild, dict):
+        if ("MANAGE_ROLES" in (cfg.required or [])) and isinstance(guild, dict):
             roles = guild.get("roles") or []
             me_roles = set(str(r) for r in ((guild.get("me") or {}).get("roles") or []))
             positions: dict[str, int] = {}
@@ -284,6 +242,9 @@ def _compute_channel_affects(guild: Dict[str, Any], cfg, bot_bits: int) -> list[
     Erwartet Channels im Format:
       { id: str, type: 'text'|'voice'|..., permission_overwrites: [ {id: str, type: 'role'|'member', allow: int, deny: int} ] }
     """
+    # Nur auswerten, wenn das Modul relevante Channels definiert – sonst keine pauschalen Channel-Warnungen
+    if not getattr(cfg, "relevant_channels", None):
+        return []
     channels = guild.get("channels") or []
     me = guild.get("me") or {}
     bot_id = str(me.get("id")) if me else None

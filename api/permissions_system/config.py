@@ -23,11 +23,6 @@ MODULES: Dict[str, ModuleRequirement] = {
             "ATTACH_FILES",
             "ADD_REACTIONS",
         ],
-        intents=[
-            # Tickets nutzen Interactions und Nachrichten-Events (für Buttons/Views)
-            "GUILD_MESSAGES",
-            "GUILDS",
-        ],
         explanations={
             "VIEW_CHANNEL": "Der Bot muss den Kanal sehen können, um Tickets zu verwalten.",
             "SEND_MESSAGES": "Der Bot muss Nachrichten in Ticket-Kanälen senden können.",
@@ -54,7 +49,6 @@ MODULES: Dict[str, ModuleRequirement] = {
             "READ_MESSAGE_HISTORY",
         ],
         optional=["MODERATE_MEMBERS", "EMBED_LINKS", "ATTACH_FILES"],
-        intents=["GUILDS", "GUILD_MEMBERS", "GUILD_MESSAGES"],
         explanations={
             "KICK_MEMBERS": "Benötigt für Kick-Befehl.",
             "BAN_MEMBERS": "Benötigt für Ban/Unban.",
@@ -66,7 +60,6 @@ MODULES: Dict[str, ModuleRequirement] = {
         module="automations",
         required=["VIEW_CHANNEL", "SEND_MESSAGES", "READ_MESSAGE_HISTORY"],
         optional=["MANAGE_MESSAGES", "EMBED_LINKS", "ATTACH_FILES"],
-        intents=["GUILDS", "GUILD_MESSAGES"],
         explanations={
             "MANAGE_MESSAGES": "Ermöglicht Automod-Aktionen (z.B. Löschen von Nachrichten).",
         },
@@ -75,7 +68,6 @@ MODULES: Dict[str, ModuleRequirement] = {
         module="roles",
         required=["MANAGE_ROLES"],
         optional=["VIEW_CHANNEL", "SEND_MESSAGES", "ADD_REACTIONS"],
-        intents=["GUILDS"],
         explanations={
             "MANAGE_ROLES": "Erforderlich für ReactionRoles/Autorole.",
         },
@@ -84,7 +76,6 @@ MODULES: Dict[str, ModuleRequirement] = {
         module="metrics",
         required=[],
         optional=["VIEW_CHANNEL", "READ_MESSAGE_HISTORY"],  # Analytics/Read-only
-        intents=["GUILDS", "GUILD_MESSAGES", "GUILD_VOICE_STATES"],
         explanations={},
     ),
 }
