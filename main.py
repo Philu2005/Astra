@@ -614,25 +614,61 @@ class Astra(commands.Bot):
 
     async def _serialize_guild_for_sync(self, guild: discord.Guild) -> dict:
         start_time = time.perf_counter()
+        # Channels inkl. Overwrites serialisieren
         channels = []
         for channel in getattr(guild, "channels", []):
-            channels.append({
+            ch_payload = {
                 "id": str(channel.id),
                 "name": str(channel.name),
                 "type": str(channel.type),
-            })
+            }
+            # permission_overwrites (optional, falls verfügbar)
+            try:
+                overwrites_payload = []
+                overwrites = getattr(channel, "overwrites", None)
+                if overwrites is not None:
+                    # discord.py: Mapping von Ziel->PermissionOverwrite
+                    for target, ow in getattr(overwrites, "items", lambda: [])():
+                        try:
+                            allow_obj, deny_obj = ow.pair()  # Permissions, Permissions
+                            overwrites_payload.append({
+                                "id": str(getattr(target, "id", None)) if getattr(target, "id", None) is not None else None,
+                                "type": "member" if isinstance(target, discord.Member) else "role",
+                                "allow": int(getattr(allow_obj, "value", 0) or 0),
+                                "deny": int(getattr(deny_obj, "value", 0) or 0),
+                            })
+                        except Exception:
+                            # Overwrite für diesen Eintrag überspringen, ohne zu scheitern
+                            continue
+                if overwrites_payload:
+                    ch_payload["permission_overwrites"] = overwrites_payload
+            except Exception:
+                # Overwrites sind optional; niemals den gesamten Snapshot gefährden
+                pass
+            channels.append(ch_payload)
 
+        # Rollen inkl. Position und voller Bitmaske
         roles = []
         for role in getattr(guild, "roles", []):
             perms = getattr(role, "permissions", None)
-            roles.append({
+            role_payload = {
                 "id": str(role.id),
                 "name": str(role.name),
                 "permissions": {
                     "administrator": bool(getattr(perms, "administrator", False)),
                     "manage_guild": bool(getattr(perms, "manage_guild", False)),
                 },
-            })
+            }
+            # Zusatzfelder für exaktere Prüfungen
+            try:
+                role_payload["position"] = int(getattr(role, "position", 0) or 0)
+            except Exception:
+                role_payload["position"] = 0
+            try:
+                role_payload["permissions_value"] = int(getattr(getattr(role, "permissions", None), "value", 0) or 0)
+            except Exception:
+                role_payload["permissions_value"] = 0
+            roles.append(role_payload)
 
         members = []
         for member in getattr(guild, "members", []):
@@ -645,7 +681,7 @@ class Astra(commands.Bot):
                 },
             })
 
-        data = {
+        data: dict = {
             "id": str(guild.id),
             "name": str(guild.name),
             "owner_id": str(guild.owner_id),
@@ -655,6 +691,35 @@ class Astra(commands.Bot):
             "roles": roles,
             "members": members,
         }
+
+        # Bot-Mitglied (me) ermitteln und vollständig serialisieren
+        try:
+            me = getattr(guild, "me", None)
+            if me is None:
+                # fetch_member nur falls nötig (kann HTTP erfordern)
+                me = await guild.fetch_member(self.user.id)  # type: ignore[attr-defined]
+            me_roles = []
+            try:
+                me_roles = [str(r.id) for r in getattr(me, "roles", [])]
+            except Exception:
+                me_roles = []
+            try:
+                me_permissions_value = int(getattr(getattr(me, "guild_permissions", None), "value", 0) or 0)
+            except Exception:
+                me_permissions_value = 0
+            if me is None or me_permissions_value == 0:
+                # Kritischer Fall: Bot-Permissions unbestimmt → als unvollständig markieren
+                # Andere Guilds dürfen weiter synchronisiert werden; diese wird später ggf. herausgefiltert
+                data["_incomplete"] = "bot_member_not_resolved"
+            else:
+                data["me"] = {
+                    "id": str(getattr(me, "id", None)),
+                    "roles": me_roles,
+                    "permissions": me_permissions_value,
+                }
+        except Exception:
+            # Fehler bei der Ermittlung des Bot-Mitglieds – Snapshot der Guild als unvollständig kennzeichnen
+            data["_incomplete"] = "bot_member_exception"
         
         # Performance-Tracking Metadaten
         data["_serialization_time"] = time.perf_counter() - start_time
@@ -771,16 +836,20 @@ class Astra(commands.Bot):
 
                 serialization_start = time.perf_counter()
                 guilds = [await self._serialize_guild_for_sync(guild) for guild in self.guilds]
+                # Unvollständige Guild-Snapshots (ohne Bot-Permissions) ausschließen
+                valid_guilds = [g for g in guilds if not g.get("_incomplete")]
                 serialization_duration = time.perf_counter() - serialization_start
                 
                 # Diagnose-Zusammenfassung der Snapshot-Daten
-                total_members = sum(g["_counts"]["members"] for g in guilds)
-                total_roles = sum(g["_counts"]["roles"] for g in guilds)
-                total_channels = sum(g["_counts"]["channels"] for g in guilds)
-                total_guilds = len(guilds)
+                total_members = sum(g["_counts"]["members"] for g in valid_guilds)
+                total_roles = sum(g["_counts"]["roles"] for g in valid_guilds)
+                total_channels = sum(g["_counts"]["channels"] for g in valid_guilds)
+                total_guilds = len(valid_guilds)
                 logging.debug(
-                    "[GuildSync] Serialisierung abgeschlossen: %s Guilds | Members=%s, Roles=%s, Channels=%s | Dauer=%.3fs",
+                    "[GuildSync] Serialisierung abgeschlossen: %s Guilds (valid=%s/%s) | Members=%s, Roles=%s, Channels=%s | Dauer=%.3fs",
                     total_guilds,
+                    total_guilds,
+                    len(guilds),
                     total_members,
                     total_roles,
                     total_channels,
@@ -791,7 +860,7 @@ class Astra(commands.Bot):
                     "mode": "full_snapshot",
                     "last_updated": datetime.now(timezone.utc).isoformat(),
                     "stats": self._build_global_stats(),
-                    "guilds": guilds,
+                    "guilds": valid_guilds,
                 }
                 
                 # Payload-Größe (nur Größe loggen, keine Inhalte/PII)
