@@ -13,6 +13,7 @@ from api.db import api_db
 from api.permissions import validate_user_id, check_user_guild_permissions
 from api.serializers import serialize_guild_summary, serialize_guild_detail, serialize_role
 from api.heartbeat import heartbeat_state, derive_bot_status
+from api.permissions_system.router import invalidate_summary_cache
 from api.guild_state import guild_state_store
 from cogs.ticket import api_publish_ticket_panel, api_update_ticket_panel
 from utils.bot_bridge import submit_bot_task, get_bot_instance
@@ -650,6 +651,11 @@ def guild_sync():
         _in_count = len(guilds)
         try:
             result = guild_state_store.replace_all(guilds, stats, last_updated)
+            # Nach vollständigem Snapshot alle gecachten Permission-Summaries invalidieren
+            try:
+                invalidate_summary_cache(None)
+            except Exception:
+                logger.debug("[GuildSync] Cache-Invalidierung fehlgeschlagen", exc_info=True)
             _cache = guild_state_store.get_guilds_ref()
             _out_count = len(_cache)
             _target_gid = 1141116981697859736

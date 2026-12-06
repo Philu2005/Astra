@@ -2,6 +2,7 @@ import logging
 from flask import Flask, jsonify
 from waitress import serve
 from api.routes import api_bp
+from api.permissions_system.router import perms_bp
 from api.db import api_db
 from api.auth import get_expected_api_key
 
@@ -27,8 +28,9 @@ def create_app(bot=None, guild_cache=None, guild_cache_lock=None, config=None) -
     except Exception as e:
         logger.error(f"Konnte internen DB‑Pool nicht starten: {type(e).__name__}")
 
-    # Blueprint registrieren
+    # Blueprints registrieren
     app.register_blueprint(api_bp)
+    app.register_blueprint(perms_bp)
 
     # Einheitliche JSON-Fehlerbehandlung
     @app.errorhandler(400)
