@@ -17,6 +17,79 @@ def _get_guild_snapshot(guild_id: int) -> Tuple[dict | None, dict]:
     return guilds.get(guild_id), meta
 
 
+def _aggregate_bot_role_bits(guild: Dict[str, Any]) -> Tuple[int | None, Dict[str, Any]]:
+    """Aggregiert die Guild-Permissions des Bot-Mitglieds aus den Rollen (+@everyone).
+
+    Anforderungen:
+    - Nur Rollen des Bot-Mitglieds berücksichtigen (+ @everyone Rolle)
+    - Rollen-Bitfelder aus `roles[].permissions_value` OR-verknüpfen
+    - Administrator ergibt sich aus den aggregierten Bits
+    - Liefert zusätzlich Diagnosedaten (z. B. genutzte Rollen-IDs)
+
+    Rückgabe:
+      (bits | None, diag)
+      None → erforderliche Daten fehlen (roles oder me.roles oder permissions_value)
+    """
+    if not isinstance(guild, dict):
+        return None, {"reason": "not_a_dict"}
+    me = guild.get("me") or {}
+    roles = guild.get("roles") or []
+    if not roles or not isinstance(roles, list):
+        return None, {"reason": "no_roles_list"}
+    me_roles = me.get("roles") or []
+    if not isinstance(me_roles, list):
+        return None, {"reason": "no_me_roles"}
+
+    # Ermittele @everyone Rolle: bevorzugt id == guild.id; Fallback name == "@everyone"
+    guild_id_str = str(guild.get("id")) if guild.get("id") is not None else None
+    everyone_id: str | None = None
+    for r in roles:
+        rid = str(r.get("id")) if r.get("id") is not None else None
+        if rid and guild_id_str and rid == guild_id_str:
+            everyone_id = rid
+            break
+    if everyone_id is None:
+        for r in roles:
+            nm = r.get("name")
+            if isinstance(nm, str) and nm == "@everyone":
+                rid = str(r.get("id")) if r.get("id") is not None else None
+                if rid:
+                    everyone_id = rid
+                    break
+
+    considered_role_ids: list[str] = []
+    if everyone_id:
+        considered_role_ids.append(everyone_id)
+    # Nur tatsächliche Bot-Rollen hinzufügen
+    considered_role_ids.extend([str(rid) for rid in me_roles if rid is not None])
+
+    # Map: RolleID -> permissions_value (int)
+    by_id: Dict[str, int] = {}
+    for r in roles:
+        rid = str(r.get("id")) if r.get("id") is not None else None
+        if not rid:
+            continue
+        pv = r.get("permissions_value")
+        if isinstance(pv, int):
+            by_id[rid] = pv
+
+    if not considered_role_ids:
+        return None, {"reason": "no_considered_roles"}
+
+    agg = 0
+    have_any = False
+    for rid in considered_role_ids:
+        if rid in by_id:
+            agg |= int(by_id[rid])
+            have_any = True
+
+    if not have_any:
+        # Keine der relevanten Rollen trägt ein numerisches Bitfeld
+        return None, {"reason": "no_permissions_value_for_roles", "considered": considered_role_ids}
+
+    return agg, {"considered": considered_role_ids}
+
+
 def compute_summary(guild_id: int) -> Tuple[SummaryResponse | None, str | None]:
     """Berechnet die Modul-Zusammenfassung.
 
@@ -31,19 +104,26 @@ def compute_summary(guild_id: int) -> Tuple[SummaryResponse | None, str | None]:
     overall_status = "ok"
     overall_issues: list[str] = []
 
-    # Minimale echte Logik: Wenn Bot Admin hat, gelten alle Permissions als vorhanden
-    me = (guild.get("me") if isinstance(guild, dict) else None)
-    if not me or not isinstance(me.get("permissions"), int):
-        # Unvollständiger Snapshot – nicht fälschlich als fehlende Rechte ausgeben
+    # Rollenbasierte Aggregation der Bot-Guild-Permissions (+@everyone)
+    agg_bits, diag = _aggregate_bot_role_bits(guild)
+    if agg_bits is None:
         return None, "upstream_unavailable"
-    bot_perms_bits = int(me.get("permissions", 0))
+
+    # Validierung gegen vom Bot gemeldete effektive Bits (falls vorhanden)
+    me = (guild.get("me") if isinstance(guild, dict) else None)
+    me_bits_ok = isinstance(me, dict) and isinstance(me.get("permissions"), int)
+    bot_perms_bits = int(agg_bits)
+    if me_bits_ok:
+        me_bits = int(me.get("permissions", 0))
+        if me_bits != bot_perms_bits:
+            # Wir überschreiben nicht; Hinweis als Issue hinzufügen (diagnostisch)
+            overall_issues.append("validation_discrepancy:me_permissions")
+
     has_admin = bool(bot_perms_bits & (1 << 3))  # Discord ADMINISTRATOR = 1<<3
 
     for module_id, cfg in MODULES.items():
         missing: list[str] = []
         if not has_admin:
-            # Ohne vollständige Channel-Overwrites zu simulieren, prüfen wir nur Guild-weite Flags grob anhand Bits
-            # Erwartet: guild["me"]["permissions"] enthält die aggregierten Guild Permissions Bits (discord.py Member.guild_permissions.value)
             for key in cfg.required:
                 if not _has_guild_permission_bit(bot_perms_bits, key):
                     missing.append(key)
@@ -149,10 +229,11 @@ def compute_details(guild_id: int, module_id: str) -> Tuple[DetailsResponse | No
     if not guild or not meta.get("last_full_sync_ts"):
         return None, "upstream_unavailable", 424
 
-    me = (guild.get("me") if isinstance(guild, dict) else None)
-    if not me or not isinstance(me.get("permissions"), int):
+    # Rollenbasierte Bits ermitteln; fehlende Rollendaten → 424 statt falscher Ergebnisse
+    agg_bits, _ = _aggregate_bot_role_bits(guild)
+    if agg_bits is None:
         return None, "upstream_unavailable", 424
-    bot_perms_bits = int(me.get("permissions", 0))
+    bot_perms_bits = int(agg_bits)
     has_admin = bool(bot_perms_bits & (1 << 3))
 
     checks: list[CheckItem] = []

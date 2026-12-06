@@ -80,6 +80,49 @@ class PermissionsSystemTests(unittest.TestCase):
         r = self.client.get(f"/api/servers/{gid}/permissions/summary", headers=self.auth)
         self.assertEqual(r.status_code, 424)
 
+    def test_role_aggregation_used_even_if_me_permissions_differs(self):
+        gid = 31415926
+        ADMIN = 1 << 3
+        guild = self._guild_with_admin(gid)
+        # Verfälsche me.permissions absichtlich (0), Rollen enthalten aber ADMIN -> Aggregation muss gewinnen
+        guild["me"]["permissions"] = 0
+        self._post_full_sync([guild])
+        r = self.client.get(f"/api/servers/{gid}/permissions/summary?force=1", headers=self.auth)
+        self.assertEqual(r.status_code, 200)
+        data = r.get_json()
+        self.assertEqual(data["overall"]["status"], "ok")
+        self.assertIn("validation_discrepancy:me_permissions", data["overall"].get("issues", []))
+
+    def test_multiple_roles_additive_permissions(self):
+        gid = 27182818
+        # Zwei Rollen, die zusammen required Rechte für 'roles' Modul (MANAGE_ROLES) und 'tickets' (VIEW_CHANNEL, SEND_MESSAGES) ergeben
+        MANAGE_ROLES = 1 << 28
+        VIEW_CHANNEL = 1 << 10
+        SEND_MESSAGES = 1 << 11
+        guild = {
+            "id": str(gid),
+            "name": "GuildMulti",
+            "owner_id": "1",
+            "member_count": 1,
+            "channels": [],
+            "roles": [
+                {"id": str(gid), "name": "@everyone", "position": 0, "permissions": {"administrator": False, "manage_guild": False}, "permissions_value": VIEW_CHANNEL},
+                {"id": "55", "name": "BotBase", "position": 5, "permissions": {"administrator": False, "manage_guild": False}, "permissions_value": SEND_MESSAGES},
+                {"id": "77", "name": "BotMgr", "position": 7, "permissions": {"administrator": False, "manage_guild": False}, "permissions_value": MANAGE_ROLES},
+            ],
+            "members": [],
+            "me": {"id": "bot", "roles": [str(gid), "55", "77"], "permissions": int(VIEW_CHANNEL | SEND_MESSAGES | MANAGE_ROLES)},
+        }
+        self._post_full_sync([guild])
+        # Details für 'roles' -> sollte ok sein (MANAGE_ROLES vorhanden)
+        r1 = self.client.get(f"/api/servers/{gid}/permissions/details?module=roles", headers=self.auth)
+        self.assertEqual(r1.status_code, 200)
+        self.assertEqual(r1.get_json()["status"], "ok")
+        # Details für 'tickets' -> benötigt VIEW_CHANNEL und SEND_MESSAGES, beides vorhanden → ok
+        r2 = self.client.get(f"/api/servers/{gid}/permissions/details?module=tickets", headers=self.auth)
+        self.assertEqual(r2.status_code, 200)
+        self.assertEqual(r2.get_json()["status"], "ok")
+
 
 if __name__ == "__main__":
     unittest.main()
