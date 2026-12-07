@@ -8,7 +8,29 @@ from discord import app_commands, File
 from discord.ext import commands
 from PIL import Image, ImageDraw, ImageChops, ImageFont
 from utils.branding import get_current_colour
+import math
 
+# ──────────────────────────────────────────────────────────────────────────────
+# XP & Level Progression
+# ──────────────────────────────────────────────────────────────────────────────
+
+MAX_LEVEL = 100
+MAX_XP = 58000
+
+
+def xp_required_for_level(level: int) -> int:
+    """
+    XP, die innerhalb des aktuellen Levels für den nächsten Levelaufstieg
+    benötigt werden.
+    """
+    if level >= MAX_LEVEL:
+        return MAX_XP
+
+    # Level 0 benötigt ebenfalls XP, statt sofort aufzusteigen.
+    if level <= 0:
+        return 30
+
+    return math.ceil(5.5 * (level ** 2) + 30 * level)
 # ──────────────────────────────────────────────────────────────────────────────
 # Assets & Styles
 # ──────────────────────────────────────────────────────────────────────────────
@@ -759,7 +781,7 @@ class LevelSystemConfigView(discord.ui.LayoutView):
                             )
                     await self.view.refresh(inter)
 
-            await i.response.send_modal(Modal())
+            await i.response.send_modal(Modal(view=self))
 
         add.callback = add_cb
         remove.callback = remove_cb
@@ -1112,30 +1134,36 @@ class Level(app_commands.Group):
 class levelsystem(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
-        self.cd_mapping = commands.CooldownMapping.from_cooldown(1, 3, commands.BucketType.guild)
+        self.cd_mapping = commands.CooldownMapping.from_cooldown(
+            1, 3, commands.BucketType.member
+        )
 
     @commands.Cog.listener()
     async def on_message(self, msg):
         if not msg.guild or msg.author.bot:
             return
 
-        # Bestehender Cooldown: maximal ein XP-Event je Server innerhalb von 3 Sekunden.
+        # Individueller Cooldown pro Mitglied und Server.
         bucket = self.cd_mapping.get_bucket(msg)
         if bucket.update_rate_limit():
             return
 
         guild_id = msg.guild.id
         user_id = msg.author.id
+
         new_level = None
-        role_id = None
+        levels_gained = 0
+        role_ids = []
+
         notification_mode = "Last Channel"
         notification_channel_id = None
         custom_message = None
 
-        # Datenbankzugriffe zuerst abschließen; Discord-API-Aufrufe danach.
+        # Datenbankzugriffe zuerst abschließen.
         async with self.bot.pool.acquire() as conn:
             async with conn.cursor() as cur:
-                # Das Levelsystem wird ausschließlich über den Serverdatensatz gesteuert.
+
+                # Serverstatus überprüfen.
                 await cur.execute(
                     "SELECT status FROM levelsystem WHERE guild_id = %s",
                     (guild_id,)
@@ -1145,7 +1173,7 @@ class levelsystem(commands.Cog):
                 if not guild_settings or int(guild_settings[0]) != 1:
                     return
 
-                # Mitgliederdatensatz getrennt in level_users anlegen.
+                # User-Datensatz anlegen, falls noch nicht vorhanden.
                 await cur.execute(
                     """
                     INSERT IGNORE INTO level_users
@@ -1155,71 +1183,82 @@ class levelsystem(commands.Cog):
                     (guild_id, user_id, 2, 0)
                 )
 
-                # Wie bisher gibt es beim ersten Beitrag noch keine XP.
+                # Beim ersten Beitrag noch keine XP vergeben.
                 if cur.rowcount > 0:
                     return
 
+                # Aktuellen User-Fortschritt laden.
                 await cur.execute(
                     """
                     SELECT user_xp, user_level
                     FROM level_users
-                    WHERE guild_id = %s AND user_id = %s
+                    WHERE guild_id = %s
+                      AND user_id = %s
                     """,
                     (guild_id, user_id)
                 )
                 user_row = await cur.fetchone()
+
                 if not user_row:
                     return
 
                 xp_start = int(user_row[0])
                 lvl_start = int(user_row[1])
 
+                # XP-Multiplikator laden.
                 await cur.execute(
                     "SELECT xp FROM levelxp WHERE guildID = %s",
                     (guild_id,)
                 )
                 xp_row = await cur.fetchone()
+
                 multiplier = float(xp_row[0]) if xp_row else 1.0
-                gain = int(random.randint(1, 5) * multiplier)
 
-                # Level 100 bleibt das Cap; XP werden bei 58.000 gedeckelt.
-                if lvl_start >= 100:
-                    new_xp = min(58000, xp_start + gain)
-                    if new_xp != xp_start:
-                        await cur.execute(
-                            """
-                            UPDATE level_users
-                            SET user_xp = %s
-                            WHERE guild_id = %s AND user_id = %s
-                            """,
-                            (new_xp, guild_id, user_id)
-                        )
-                    return
+                # XP-Gewinn berechnen.
+                gain = max(1, int(random.randint(1, 5) * multiplier))
 
-                xp_end = 5.5 * (lvl_start ** 2) + 30 * lvl_start
-                new_total = xp_start + gain
+                new_level = lvl_start
+                new_xp = xp_start
 
-                if new_total < xp_end:
-                    await cur.execute(
-                        """
-                        UPDATE level_users
-                        SET user_xp = %s
-                        WHERE guild_id = %s AND user_id = %s
-                        """,
-                        (new_total, guild_id, user_id)
-                    )
-                    return
+                # Auf Level 100 keine weiteren Level-Ups.
+                if lvl_start >= MAX_LEVEL:
+                    new_xp = min(MAX_XP, xp_start + gain)
 
-                # Level-Up: Level erhöhen und XP wie bisher auf 1 zurücksetzen.
-                new_level = lvl_start + 1
+                else:
+                    # XP zum bestehenden Fortschritt addieren.
+                    new_xp = xp_start + gain
+
+                    # Alle möglichen Level-Ups verarbeiten.
+                    while new_level < MAX_LEVEL:
+                        required_xp = xp_required_for_level(new_level)
+
+                        if new_xp < required_xp:
+                            break
+
+                        new_xp -= required_xp
+                        new_level += 1
+                        levels_gained += 1
+
+                    # XP-Cap auf Level 100.
+                    if new_level >= MAX_LEVEL:
+                        new_level = MAX_LEVEL
+                        new_xp = min(new_xp, MAX_XP)
+
+                # Fortschritt speichern.
                 await cur.execute(
                     """
                     UPDATE level_users
-                    SET user_level = %s, user_xp = %s
-                    WHERE guild_id = %s AND user_id = %s
+                    SET user_level = %s,
+                        user_xp    = %s
+                    WHERE guild_id = %s
+                      AND user_id = %s
                     """,
-                    (new_level, 1, guild_id, user_id)
+                    (new_level, new_xp, guild_id, user_id)
                 )
+
+                # Ohne Levelaufstieg keine weiteren Aktionen.
+                if levels_gained == 0:
+                    return
 
                 # Benachrichtigungseinstellungen laden.
                 await cur.execute(
@@ -1227,87 +1266,149 @@ class levelsystem(commands.Cog):
                     (guild_id,)
                 )
                 channel_row = await cur.fetchone()
+
                 if channel_row:
                     notification_mode = str(channel_row[0])
 
                 if notification_mode.isdigit():
                     notification_channel_id = int(notification_mode)
 
+                # Individuelle Level-Up-Nachricht laden.
                 await cur.execute(
                     "SELECT message FROM levelmsg WHERE guildID = %s",
                     (guild_id,)
                 )
                 message_row = await cur.fetchone()
+
                 custom_message = message_row[0] if message_row else None
 
-                await cur.execute(
-                    """
-                    SELECT roleID
-                    FROM levelroles
-                    WHERE guildID = %s AND levelreq = %s
-                    """,
-                    (guild_id, new_level)
+                # Alle Level-Rollen für sämtliche erreichten Level laden.
+                reached_levels = list(
+                    range(lvl_start + 1, new_level + 1)
                 )
-                reward_row = await cur.fetchone()
-                role_id = int(reward_row[0]) if reward_row else None
 
-        # CommunityGoal erst nach erfolgreichem DB-Update aktualisieren.
+                if reached_levels:
+                    placeholders = ", ".join(["%s"] * len(reached_levels))
+
+                    await cur.execute(
+                        f"""
+                        SELECT roleID
+                        FROM levelroles
+                        WHERE guildID = %s
+                        AND levelreq IN ({placeholders})
+                        """,
+                        (guild_id, *reached_levels)
+                    )
+
+                    reward_rows = await cur.fetchall()
+                    role_ids = list({
+                        int(row[0])
+                        for row in reward_rows
+                    })
+
+        # Datenbankverbindung ist hier bereits freigegeben.
+
+        # CommunityGoals für jeden erreichten Levelaufstieg aktualisieren.
         cog = self.bot.get_cog("CommunityGoalsCog")
-        if cog:
-            try:
-                await cog.count_levelup(guild_id)
-            except Exception:
-                pass
 
-        # Levelrolle vergeben.
-        if role_id:
-            role = msg.guild.get_role(role_id)
-            if role and role not in msg.author.roles:
+        if cog:
+            for _ in range(levels_gained):
                 try:
-                    await msg.author.add_roles(role, reason=f"Level-Up auf Level {new_level}")
+                    await cog.count_levelup(guild_id)
+                except Exception:
+                    pass
+
+        # Alle passenden Belohnungsrollen vergeben.
+        if role_ids:
+            roles_to_add = [
+                role
+                for role_id in role_ids
+                if (role := msg.guild.get_role(role_id)) is not None
+                   and role not in msg.author.roles
+            ]
+
+            if roles_to_add:
+                try:
+                    await msg.author.add_roles(
+                        *roles_to_add,
+                        reason=f"Level-Up auf Level {new_level}"
+                    )
                 except (discord.Forbidden, discord.HTTPException):
                     pass
 
-        # "Deactivated" unterdrückt nur die Nachricht, nicht die Reward-Rolle.
+        # Deaktivierte Benachrichtigungen unterdrücken
+        # nicht die XP-Vergabe oder Rollenbelohnungen.
         if notification_mode == "Deactivated":
             return
 
+        # Nachricht erstellen.
         level_text = (
             custom_message.replace("%member", str(msg.author.mention))
             .replace("%level", str(new_level))
             if custom_message
             else f"Weiter so {msg.author.mention}! Du hast Level {new_level} erreicht."
         )
+
         embed = discord.Embed(
             title="Level-UP",
             description=level_text,
             color=get_current_colour()
         )
 
+        # Benachrichtigung versenden.
         try:
             if notification_mode == "Private Message":
-                await msg.author.send(msg.author.mention, embed=embed)
+                await msg.author.send(
+                    msg.author.mention,
+                    embed=embed
+                )
+
             elif notification_channel_id is not None:
                 channel = self.bot.get_channel(notification_channel_id)
+
                 if channel is None:
                     try:
-                        channel = await self.bot.fetch_channel(notification_channel_id)
-                    except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                        channel = await self.bot.fetch_channel(
+                            notification_channel_id
+                        )
+                    except (
+                            discord.NotFound,
+                            discord.Forbidden,
+                            discord.HTTPException
+                    ):
                         channel = None
 
+                # Ungültigen Kanal auf Standard zurücksetzen.
                 if channel is None:
                     async with self.bot.pool.acquire() as conn:
                         async with conn.cursor() as cur:
                             await cur.execute(
-                                "UPDATE levelchannel SET type = %s WHERE guildID = %s",
+                                """
+                                UPDATE levelchannel
+                                SET type = %s
+                                WHERE guildID = %s
+                                """,
                                 ("Last Channel", guild_id)
                             )
+
                     channel = msg.channel
 
-                await channel.send(msg.author.mention, embed=embed)
+                await channel.send(
+                    msg.author.mention,
+                    embed=embed
+                )
+
             else:
-                await msg.channel.send(msg.author.mention, embed=embed)
-        except (discord.Forbidden, discord.HTTPException, AttributeError):
+                await msg.channel.send(
+                    msg.author.mention,
+                    embed=embed
+                )
+
+        except (
+                discord.Forbidden,
+                discord.HTTPException,
+                AttributeError
+        ):
             pass
 
     @app_commands.command(name="setlevel", description="Setze das Level eines Mitglieds auf deinem Server.")
