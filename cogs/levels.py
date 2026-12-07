@@ -802,16 +802,16 @@ class Level(app_commands.Group):
 
         async with self.bot.pool.acquire() as conn:
             async with conn.cursor() as cur:
-                await cur.execute("SELECT enabled FROM levelsystem WHERE guild_id=%s", (interaction.guild.id,))
+                await cur.execute("SELECT status FROM levelsystem WHERE guild_id=%s", (interaction.guild.id,))
                 enabled = await cur.fetchone()
-                if not enabled or enabled[0] == 0:
+                if not enabled or int(enabled[0]) != 1:
                     return await interaction.response.send_message(
                         "<:Astra_x:1141303954555289600> **Das Levelsystem ist auf diesem Server deaktiviert.**",
                         ephemeral=True
                     )
 
                 await cur.execute(
-                    "SELECT user_xp, user_level FROM levelsystem WHERE client_id=%s AND guild_id=%s",
+                    "SELECT user_xp, user_level FROM level_users WHERE user_id=%s AND guild_id=%s",
                     (user.id, interaction.guild.id)
                 )
                 row = await cur.fetchone()
@@ -832,7 +832,7 @@ class Level(app_commands.Group):
                 bg_path = style_to_path(style_name)
 
                 await cur.execute(
-                    "SELECT client_id FROM levelsystem WHERE guild_id=%s ORDER BY user_level DESC, user_xp DESC",
+                    "SELECT user_id FROM level_users WHERE guild_id=%s ORDER BY user_level DESC, user_xp DESC",
                     (interaction.guild.id,)
                 )
                 rows = await cur.fetchall()
@@ -945,7 +945,7 @@ class Level(app_commands.Group):
         async with self.bot.pool.acquire() as conn:
             async with conn.cursor() as cur:
                 await cur.execute(
-                    "SELECT user_xp, user_level FROM levelsystem WHERE client_id=%s AND guild_id=%s",
+                    "SELECT user_xp, user_level FROM level_users WHERE user_id=%s AND guild_id=%s",
                     (interaction.user.id, interaction.guild.id)
                 )
                 row = await cur.fetchone()
@@ -953,7 +953,7 @@ class Level(app_commands.Group):
                 xp_end = 5.5 * (lvl_start ** 2) + 30 * lvl_start
 
                 await cur.execute(
-                    "SELECT client_id FROM levelsystem WHERE guild_id=%s ORDER BY user_level DESC, user_xp DESC",
+                    "SELECT user_id FROM level_users WHERE guild_id=%s ORDER BY user_level DESC, user_xp DESC",
                     (interaction.guild.id,)
                 )
                 rows = await cur.fetchall()
@@ -1027,64 +1027,24 @@ class Level(app_commands.Group):
     @app_commands.guild_only()
     @app_commands.checks.has_permissions(manage_guild=True)
     async def status(self, interaction: discord.Interaction, arg: Literal['Einschalten', 'Ausschalten']):
+        new_status = 1 if arg == "Einschalten" else 0
 
         async with self.bot.pool.acquire() as conn:
             async with conn.cursor() as cur:
-
-                # 👉 CHECK EXISTENCE
                 await cur.execute(
-                    "SELECT enabled FROM levelsystem WHERE guild_id = %s",
-                    (interaction.guild.id,)
+                    """
+                    INSERT INTO levelsystem (guild_id, status)
+                    VALUES (%s, %s)
+                    ON DUPLICATE KEY UPDATE status = %s
+                    """,
+                    (interaction.guild.id, new_status, new_status)
                 )
-                row = await cur.fetchone()
 
-                # 👉 AUTO CREATE SYSTEM
-                if not row:
-                    await cur.execute(
-                        "INSERT INTO levelsystem (client_id, user_xp, user_level, guild_id, enabled) "
-                        "VALUES (%s, %s, %s, %s, %s)",
-                        (interaction.user.id, 0, 0, interaction.guild.id, 1 if arg == "Einschalten" else 0)
-                    )
-
-                    return await interaction.response.send_message(
-                        f"<:Astra_accept:1141303821176422460> **Levelsystem wurde erstellt und {'aktiviert' if arg == 'Einschalten' else 'deaktiviert'}.**"
-                    )
-
-                enabled = row[0]
-
-                # 👉 NORMAL LOGIC
-                if arg == "Einschalten":
-                    if enabled == 1:
-                        return await interaction.response.send_message(
-                            "<:Astra_x:1141303954555289600> Bereits aktiviert.",
-                            ephemeral=True
-                        )
-
-                    await cur.execute(
-                        "UPDATE levelsystem SET enabled = 1 WHERE guild_id = %s",
-                        (interaction.guild.id,)
-                    )
-
-                    return await interaction.response.send_message(
-                        "<:Astra_accept:1141303821176422460> Levelsystem aktiviert."
-                    )
-
-                if arg == "Ausschalten":
-                    if enabled == 0:
-                        return await interaction.response.send_message(
-                            "<:Astra_x:1141303954555289600> Bereits deaktiviert.",
-                            ephemeral=True
-                        )
-
-                    await cur.execute(
-                        "UPDATE levelsystem SET enabled = 0 WHERE guild_id = %s",
-                        (interaction.guild.id,)
-                    )
-
-                    return await interaction.response.send_message(
-                        "<:Astra_accept:1141303821176422460> Levelsystem deaktiviert."
-                    )
-                return None
+        action = "aktiviert" if new_status else "deaktiviert"
+        await interaction.response.send_message(
+            f"<:Astra_accept:1141303821176422460> **Levelsystem {action}.**",
+            ephemeral=True
+        )
 
     @app_commands.command(name="leaderboard", description="Zeigt das Top 10 Level und XP Leaderboard an.")
     @app_commands.guild_only()
@@ -1092,7 +1052,7 @@ class Level(app_commands.Group):
         async with self.bot.pool.acquire() as conn:
             async with conn.cursor() as cur:
                 await cur.execute(
-                    "SELECT client_id, user_level, user_xp FROM levelsystem WHERE guild_id = %s ORDER BY user_level DESC, user_xp DESC LIMIT 10",
+                    "SELECT user_id, user_level, user_xp FROM level_users WHERE guild_id = %s ORDER BY user_level DESC, user_xp DESC LIMIT 10",
                     (interaction.guild.id,)
                 )
                 top10 = await cur.fetchall()
@@ -1128,7 +1088,7 @@ class Level(app_commands.Group):
         async with self.bot.pool.acquire() as conn:
             async with conn.cursor() as cur:
                 await cur.execute(
-                    "SELECT enabled FROM levelsystem WHERE guild_id=%s",
+                    "SELECT status FROM levelsystem WHERE guild_id=%s",
                     (interaction.guild.id,)
                 )
                 enabled = await cur.fetchone()
@@ -1156,341 +1116,253 @@ class levelsystem(commands.Cog):
 
     @commands.Cog.listener()
     async def on_message(self, msg):
-        if not msg.guild:
-            return
-        if msg.author.bot:
+        if not msg.guild or msg.author.bot:
             return
 
+        # Bestehender Cooldown: maximal ein XP-Event je Server innerhalb von 3 Sekunden.
+        bucket = self.cd_mapping.get_bucket(msg)
+        if bucket.update_rate_limit():
+            return
+
+        guild_id = msg.guild.id
+        user_id = msg.author.id
+        new_level = None
+        role_id = None
+        notification_mode = "Last Channel"
+        notification_channel_id = None
+        custom_message = None
+
+        # Datenbankzugriffe zuerst abschließen; Discord-API-Aufrufe danach.
         async with self.bot.pool.acquire() as conn:
             async with conn.cursor() as cur:
-                # Cooldown pro Guild
-                bucket = self.cd_mapping.get_bucket(msg)
-                retry_after = bucket.update_rate_limit()
-                if retry_after:
-                    return
-
-                # Datensatz laden/erstellen
+                # Das Levelsystem wird ausschließlich über den Serverdatensatz gesteuert.
                 await cur.execute(
-                    "SELECT user_xp, user_level FROM levelsystem WHERE client_id = (%s) AND guild_id = (%s)",
-                    (msg.author.id, msg.guild.id)
+                    "SELECT status FROM levelsystem WHERE guild_id = %s",
+                    (guild_id,)
                 )
-                rows = await cur.fetchall()
+                guild_settings = await cur.fetchone()
 
-                await cur.execute("SELECT enabled FROM levelsystem WHERE guild_id = (%s)", (msg.guild.id,))
-                enabled = await cur.fetchone()
-
-                if len(rows) == 0:
-                    # Ersteintrag (System-Flag bleibt 0 = deaktiviert bis /status einschaltet)
-                    await cur.execute(
-                        "INSERT INTO levelsystem (client_id, user_xp, user_level, guild_id, enabled) "
-                        "VALUES (%s, %s, %s, %s, %s)",
-                        (msg.author.id, 2, 0, msg.guild.id, 0)
-                    )
+                if not guild_settings or int(guild_settings[0]) != 1:
                     return
 
-                if enabled[0] == 0:
+                # Mitgliederdatensatz getrennt in level_users anlegen.
+                await cur.execute(
+                    """
+                    INSERT IGNORE INTO level_users
+                        (guild_id, user_id, user_xp, user_level)
+                    VALUES (%s, %s, %s, %s)
+                    """,
+                    (guild_id, user_id, 2, 0)
+                )
+
+                # Wie bisher gibt es beim ersten Beitrag noch keine XP.
+                if cur.rowcount > 0:
                     return
 
-                # --- Aktuelle Werte
-                xp_start = int(rows[0][0])
-                lvl_start = int(rows[0][1])
+                await cur.execute(
+                    """
+                    SELECT user_xp, user_level
+                    FROM level_users
+                    WHERE guild_id = %s AND user_id = %s
+                    """,
+                    (guild_id, user_id)
+                )
+                user_row = await cur.fetchone()
+                if not user_row:
+                    return
 
-                # XP bis Levelende (deine Formel)
-                xp_end = 5.5 * (lvl_start ** 2) + 30 * lvl_start
+                xp_start = int(user_row[0])
+                lvl_start = int(user_row[1])
 
-                # XP-Boost prüfen
-                await cur.execute("SELECT xp FROM levelxp WHERE guildID = %s", (msg.guild.id,))
-                xpres = await cur.fetchone()
-
-                multiplier = float(xpres[0]) if xpres else 1.0
-
+                await cur.execute(
+                    "SELECT xp FROM levelxp WHERE guildID = %s",
+                    (guild_id,)
+                )
+                xp_row = await cur.fetchone()
+                multiplier = float(xp_row[0]) if xp_row else 1.0
                 gain = int(random.randint(1, 5) * multiplier)
 
-                # ------------------------------
-                # HARD CAP & EARLY RETURN (Lvl 100)
-                # ------------------------------
+                # Level 100 bleibt das Cap; XP werden bei 58.000 gedeckelt.
                 if lvl_start >= 100:
-                    # Wenn schon voll -> direkt raus
-                    if xp_start >= 58000:
-                        return
-
-                    # Anheben, aber bei 58k deckeln
-                    new_total = min(58000, xp_start + gain)
-                    await cur.execute(
-                        "UPDATE levelsystem SET user_xp = (%s) WHERE client_id = (%s) AND guild_id = (%s)",
-                        (new_total, msg.author.id, msg.guild.id)
-                    )
+                    new_xp = min(58000, xp_start + gain)
+                    if new_xp != xp_start:
+                        await cur.execute(
+                            """
+                            UPDATE level_users
+                            SET user_xp = %s
+                            WHERE guild_id = %s AND user_id = %s
+                            """,
+                            (new_xp, guild_id, user_id)
+                        )
                     return
 
-                # ------------------------------
-                # Normale Logik für Level < 100
-                # ------------------------------
+                xp_end = 5.5 * (lvl_start ** 2) + 30 * lvl_start
                 new_total = xp_start + gain
 
-                # Nur XP erhöhen, falls unter Schwelle
                 if new_total < xp_end:
                     await cur.execute(
-                        "UPDATE levelsystem SET user_xp = (%s) WHERE client_id = (%s) AND guild_id = (%s)",
-                        (new_total, msg.author.id, msg.guild.id)
+                        """
+                        UPDATE level_users
+                        SET user_xp = %s
+                        WHERE guild_id = %s AND user_id = %s
+                        """,
+                        (new_total, guild_id, user_id)
                     )
                     return
 
-                # --- Level-Up ---
+                # Level-Up: Level erhöhen und XP wie bisher auf 1 zurücksetzen.
+                new_level = lvl_start + 1
                 await cur.execute(
-                    "UPDATE levelsystem SET user_level = (%s) WHERE client_id = (%s) AND guild_id = (%s)",
-                    (lvl_start + 1, msg.author.id, msg.guild.id)
+                    """
+                    UPDATE level_users
+                    SET user_level = %s, user_xp = %s
+                    WHERE guild_id = %s AND user_id = %s
+                    """,
+                    (new_level, 1, guild_id, user_id)
                 )
-                # Nach Level-Up startest du bei 1 XP (wie zuvor)
+
+                # Benachrichtigungseinstellungen laden.
                 await cur.execute(
-                    "UPDATE levelsystem SET user_xp = (%s) WHERE client_id = (%s) AND guild_id = (%s)",
-                    (1, msg.author.id, msg.guild.id)
+                    "SELECT type FROM levelchannel WHERE guildID = %s",
+                    (guild_id,)
                 )
+                channel_row = await cur.fetchone()
+                if channel_row:
+                    notification_mode = str(channel_row[0])
 
-                # --- CommunityGoal: Levelup-Progress inkrementieren ---
-                cog = self.bot.get_cog("CommunityGoalsCog")
-                if cog:
-                    await cog.count_levelup(msg.guild.id)
+                if notification_mode.isdigit():
+                    notification_channel_id = int(notification_mode)
 
-                # ------------------------------
-                # Dein bestehender Benachrichtigungs-/Rollen-Code
-                # (unverändert übernommen)
-                # ------------------------------
-                await cur.execute("SELECT type FROM levelchannel WHERE guildID = (%s)", (msg.guild.id,))
-                result6 = await cur.fetchone()
+                await cur.execute(
+                    "SELECT message FROM levelmsg WHERE guildID = %s",
+                    (guild_id,)
+                )
+                message_row = await cur.fetchone()
+                custom_message = message_row[0] if message_row else None
 
-                if not result6:
-                    await cur.execute("SELECT message FROM levelmsg WHERE guildID = (%s)", (msg.guild.id))
-                    messageres = await cur.fetchone()
-                    if messageres is None:
-                        await cur.execute(
-                            "SELECT roleID FROM levelroles WHERE guildID = (%s) and levelreq = (%s)",
-                            (msg.guild.id, int(lvl_start) + 1)
-                        )
-                        result8 = await cur.fetchone()
-                        if result8:
-                            roleid = result8[0]
-                            role = msg.guild.get_role(roleid)
-                            member = msg.author
-                            if role not in member.roles:
-                                await member.add_roles(role)
-                            embed = discord.Embed(
-                                title="Level-UP",
-                                description=f"Weiter so {msg.author.mention}! Du hast Level {int(lvl_start) + 1} erreicht",
-                                color=get_current_colour()
-                            )
-                            await msg.channel.send(msg.author.mention, embed=embed)
-                        if not result8:
-                            embed = discord.Embed(
-                                title="Level-UP",
-                                description=f"Weiter so {msg.author.mention}! Du hast Level {int(lvl_start) + 1} erreicht",
-                                color=get_current_colour()
-                            )
-                            await msg.channel.send(msg.author.mention, embed=embed)
-                    else:
-                        await cur.execute(
-                            "SELECT roleID FROM levelroles WHERE guildID = (%s) and levelreq = (%s)",
-                            (msg.guild.id, int(lvl_start) + 1)
-                        )
-                        result5 = await cur.fetchone()
-                        lvl = int(lvl_start + 1)
-                        finalmsg = messageres[0].replace("%member", str(msg.author.mention)).replace("%level", str(lvl))
-                        if result5:
-                            roleid = result5[0]
-                            role = msg.guild.get_role(roleid)
-                            member = msg.author
-                            if role not in member.roles:
-                                await member.add_roles(role)
-                            embed = discord.Embed(title="Level-UP", description=finalmsg, color=get_current_colour())
-                            await msg.channel.send(msg.author.mention, embed=embed)
-                        if not result5:
-                            embed = discord.Embed(title="Level-UP", description=finalmsg, color=get_current_colour())
-                            await msg.channel.send(msg.author.mention, embed=embed)
-                    return
+                await cur.execute(
+                    """
+                    SELECT roleID
+                    FROM levelroles
+                    WHERE guildID = %s AND levelreq = %s
+                    """,
+                    (guild_id, new_level)
+                )
+                reward_row = await cur.fetchone()
+                role_id = int(reward_row[0]) if reward_row else None
 
-                if result6[0] == "Private Message":
-                    await cur.execute("SELECT message FROM levelmsg WHERE guildID = (%s)", (msg.guild.id))
-                    messageres = await cur.fetchone()
-                    if messageres is None:
-                        await cur.execute(
-                            "SELECT roleID FROM levelroles WHERE guildID = (%s) and levelreq = (%s)",
-                            (msg.guild.id, int(lvl_start) + 1)
-                        )
-                        result11 = await cur.fetchone()
-                        if result11:
-                            roleid = result11[0]
-                            role = msg.guild.get_role(roleid)
-                            member = msg.author
-                            if role not in member.roles:
-                                await member.add_roles(role)
-                        embed = discord.Embed(
-                            title="Level-UP",
-                            description=f"Weiter so {msg.author.mention}! Du hast Level {int(lvl_start) + 1} erreicht",
-                            color=get_current_colour()
-                        )
-                        await msg.author.send(msg.author.mention, embed=embed)
-                    else:
-                        await cur.execute(
-                            "SELECT roleID FROM levelroles WHERE guildID = (%s) and levelreq = (%s)",
-                            (msg.guild.id, int(lvl_start) + 1)
-                        )
-                        result10 = await cur.fetchone()
-                        lvl = int(lvl_start + 1)
-                        finalmsg = messageres[0].replace("%member", str(msg.author.mention)).replace("%level", str(lvl))
-                        if result10:
-                            roleid = result10[0]
-                            role = msg.guild.get_role(roleid)
-                            member = msg.author
-                            if role not in member.roles:
-                                await member.add_roles(role)
-                        embed = discord.Embed(title="Level-UP", description=finalmsg, color=get_current_colour())
-                        await msg.author.send(msg.author.mention, embed=embed)
-                    return
+        # CommunityGoal erst nach erfolgreichem DB-Update aktualisieren.
+        cog = self.bot.get_cog("CommunityGoalsCog")
+        if cog:
+            try:
+                await cog.count_levelup(guild_id)
+            except Exception:
+                pass
 
-                if result6[0] == "Deactivated":
-                    await cur.execute(
-                        "SELECT roleID FROM levelroles WHERE guildID = (%s) and levelreq = (%s)",
-                        (msg.guild.id, int(lvl_start) + 1)
-                    )
-                    result12 = await cur.fetchone()
-                    if result12:
-                        roleid = result12[0]
-                        role = msg.guild.get_role(roleid)
-                        member = msg.author
-                        if role not in member.roles:
-                            await member.add_roles(role)
-                    return
+        # Levelrolle vergeben.
+        if role_id:
+            role = msg.guild.get_role(role_id)
+            if role and role not in msg.author.roles:
+                try:
+                    await msg.author.add_roles(role, reason=f"Level-Up auf Level {new_level}")
+                except (discord.Forbidden, discord.HTTPException):
+                    pass
 
-                if result6[0] == "Last Channel":
-                    await cur.execute("SELECT message FROM levelmsg WHERE guildID = (%s)", (msg.guild.id))
-                    messageres = await cur.fetchone()
-                    if messageres is None:
-                        await cur.execute(
-                            "SELECT roleID FROM levelroles WHERE guildID = (%s) and levelreq = (%s)",
-                            (msg.guild.id, int(lvl_start) + 1)
-                        )
-                        result15 = await cur.fetchone()
-                        if result15:
-                            roleid = result15[0]
-                            role = msg.guild.get_role(roleid)
-                            member = msg.author
-                            if role not in member.roles:
-                                await member.add_roles(role)
-                        embed = discord.Embed(
-                            title="Level-UP",
-                            description=f"Weiter so {msg.author.mention}! Du hast Level {int(lvl_start) + 1} erreicht",
-                            color=get_current_colour()
-                        )
-                        await msg.channel.send(msg.author.mention, embed=embed)
-                    else:
-                        await cur.execute(
-                            "SELECT roleID FROM levelroles WHERE guildID = (%s) and levelreq = (%s)",
-                            (msg.guild.id, int(lvl_start) + 1)
-                        )
-                        result14 = await cur.fetchone()
-                        lvl = int(lvl_start + 1)
-                        finalmsg = messageres[0].replace("%member", str(msg.author.mention)).replace("%level", str(lvl))
-                        if result14 is not None:
-                            roleid = result14[0]
-                            role = msg.guild.get_role(roleid)
-                            member = msg.author
-                            if role not in member.roles:
-                                await member.add_roles(role)
-                        embed = discord.Embed(title="Level-UP", description=finalmsg, color=get_current_colour())
-                        await msg.channel.send(msg.author.mention, embed=embed)
-                    return
+        # "Deactivated" unterdrückt nur die Nachricht, nicht die Reward-Rolle.
+        if notification_mode == "Deactivated":
+            return
 
-                if result6[0].isnumeric():
-                    await cur.execute("SELECT message FROM levelmsg WHERE guildID = (%s)", (msg.guild.id))
-                    messageres = await cur.fetchone()
+        level_text = (
+            custom_message.replace("%member", str(msg.author.mention))
+            .replace("%level", str(new_level))
+            if custom_message
+            else f"Weiter so {msg.author.mention}! Du hast Level {new_level} erreicht."
+        )
+        embed = discord.Embed(
+            title="Level-UP",
+            description=level_text,
+            color=get_current_colour()
+        )
 
-                    channel = self.bot.get_channel(int(result6[0]))
+        try:
+            if notification_mode == "Private Message":
+                await msg.author.send(msg.author.mention, embed=embed)
+            elif notification_channel_id is not None:
+                channel = self.bot.get_channel(notification_channel_id)
+                if channel is None:
+                    try:
+                        channel = await self.bot.fetch_channel(notification_channel_id)
+                    except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                        channel = None
 
-                    if channel is None:
-                        try:
-                            channel = await self.bot.fetch_channel(int(result6[0]))
-                        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                if channel is None:
+                    async with self.bot.pool.acquire() as conn:
+                        async with conn.cursor() as cur:
                             await cur.execute(
                                 "UPDATE levelchannel SET type = %s WHERE guildID = %s",
-                                ("Last Channel", msg.guild.id)
+                                ("Last Channel", guild_id)
                             )
-                            channel = msg.channel
+                    channel = msg.channel
 
-                    if messageres is None:
-                        await cur.execute(
-                            "SELECT roleID FROM levelroles WHERE guildID = (%s) and levelreq = (%s)",
-                            (msg.guild.id, int(lvl_start) + 1)
-                        )
-                        result9 = await cur.fetchone()
-                        if result9:
-                            roleid = result9[0]
-                            role = msg.guild.get_role(roleid)
-                            member = msg.author
-                            if role not in member.roles:
-                                await member.add_roles(role)
-                        embed = discord.Embed(
-                            title="Level-UP",
-                            description=f"Weiter so {msg.author.mention}! Du hast Level {int(lvl_start) + 1} erreicht.",
-                            color=get_current_colour()
-                        )
-                        try:
-                            await channel.send(msg.author.mention, embed=embed)
-                        except:
-                            pass
-                    else:
-                        lvl = int(lvl_start + 1)
-                        finalmsg = messageres[0].replace("%member", str(msg.author.mention)).replace("%level", str(lvl))
-                        await cur.execute(
-                            "SELECT roleID FROM levelroles WHERE guildID = (%s) and levelreq = (%s)",
-                            (msg.guild.id, int(lvl_start) + 1)
-                        )
-                        result5 = await cur.fetchone()
-                        if result5:
-                            roleid = result5[0]
-                            role = msg.guild.get_role(roleid)
-                            member = msg.author
-                            if role not in member.roles:
-                                await member.add_roles(role)
-                        embed = discord.Embed(title="Level-UP", description=finalmsg, color=get_current_colour())
-                        await channel.send(msg.author.mention, embed=embed)
-                    return
+                await channel.send(msg.author.mention, embed=embed)
+            else:
+                await msg.channel.send(msg.author.mention, embed=embed)
+        except (discord.Forbidden, discord.HTTPException, AttributeError):
+            pass
 
     @app_commands.command(name="setlevel", description="Setze das Level eines Mitglieds auf deinem Server.")
     @app_commands.guild_only()
     @app_commands.checks.has_permissions(manage_guild=True)
     async def levelsystem_setlevel(self, interaction: discord.Interaction, member: discord.Member, level: int):
-        """Set the level from a user on your server."""
+        """Setzt das Level eines Mitglieds auf dem aktuellen Server."""
+        if level < 0 or level > 100:
+            return await interaction.response.send_message(
+                "<:Astra_x:1141303954555289600> **Das Level muss zwischen 0 und 100 liegen.**",
+                ephemeral=True
+            )
+
         async with self.bot.pool.acquire() as conn:
             async with conn.cursor() as cur:
-                if level > 100:
-                    await interaction.response.send_message(
-                        "<:Astra_x:1141303954555289600> **Das Level kann icht höher als 100 sein.**",
-                        ephemeral=True)
-                if level <= 100:
-                    await cur.execute(f"SELECT enabled FROM levelsystem WHERE guild_id = (%s)",
-                                      (interaction.guild.id))
-                    enabled = await cur.fetchone()
-                    if enabled[0] == 0:
-                        await interaction.response.send_message(
-                            "<:Astra_x:1141303954555289600> **Das Levelsystem ist auf diesem Server bereits deaktiviert.**",
-                            ephemeral=True)
-                    if enabled[0] == 1:
-                        await cur.execute(
-                            f"SELECT user_xp, user_level FROM levelsystem WHERE client_id = (%s) AND guild_id = (%s)",
-                            (member.id, interaction.guild.id))
-                        result = await cur.fetchall()
-                        if not result:
-                            await interaction.response.send_message(
-                                "<:Astra_x:1141303954555289600> **Keine Einträge für diesen User gefunden.**",
-                                ephemeral=True)
-                        if result:
-                            await cur.execute(
-                                "UPDATE levelsystem SET user_level = (%s) WHERE guild_id = (%s) and client_id = (%s)",
-                                (level, interaction.guild.id, member.id))
-                            await cur.execute(
-                                "UPDATE levelsystem SET user_xp = (%s) WHERE guild_id = (%s) and client_id = (%s) and user_level = (%s)",
-                                (0 + 1, interaction.guild.id, member.id, level))
-                            await interaction.response.send_message(
-                                f"<:Astra_accept:1141303821176422460> **Der User {member.mention} wurde auf Level `{level}` gesetzt.**")
+                await cur.execute(
+                    "SELECT status FROM levelsystem WHERE guild_id = %s",
+                    (interaction.guild.id,)
+                )
+                status_row = await cur.fetchone()
+
+                if not status_row or int(status_row[0]) != 1:
+                    return await interaction.response.send_message(
+                        "<:Astra_x:1141303954555289600> **Das Levelsystem ist auf diesem Server deaktiviert.**",
+                        ephemeral=True
+                    )
+
+                await cur.execute(
+                    """
+                    SELECT user_xp, user_level
+                    FROM level_users
+                    WHERE guild_id = %s AND user_id = %s
+                    """,
+                    (interaction.guild.id, member.id)
+                )
+                user_row = await cur.fetchone()
+
+                if not user_row:
+                    return await interaction.response.send_message(
+                        "<:Astra_x:1141303954555289600> **Keine Einträge für diesen User gefunden.**",
+                        ephemeral=True
+                    )
+
+                await cur.execute(
+                    """
+                    UPDATE level_users
+                    SET user_level = %s, user_xp = %s
+                    WHERE guild_id = %s AND user_id = %s
+                    """,
+                    (level, 1, interaction.guild.id, member.id)
+                )
+
+        await interaction.response.send_message(
+            f"<:Astra_accept:1141303821176422460> **Der User {member.mention} wurde auf Level `{level}` gesetzt.**"
+        )
 
     @app_commands.command(name="setxp", description="Setze die XP eines Mitglieds innerhalb seines aktuellen Levels.")
     @app_commands.guild_only()
@@ -1507,9 +1379,9 @@ class levelsystem(commands.Cog):
         async with self.bot.pool.acquire() as conn:
             async with conn.cursor() as cur:
                 # System aktiv?
-                await cur.execute("SELECT enabled FROM levelsystem WHERE guild_id = (%s)", (interaction.guild.id,))
+                await cur.execute("SELECT status FROM levelsystem WHERE guild_id = (%s)", (interaction.guild.id,))
                 enabled = await cur.fetchone()
-                if not enabled or enabled[0] == 0:
+                if not enabled or int(enabled[0]) != 1:
                     return await interaction.response.send_message(
                         "<:Astra_x:1141303954555289600> **Das Levelsystem ist auf diesem Server deaktiviert.**",
                         ephemeral=True
@@ -1517,7 +1389,7 @@ class levelsystem(commands.Cog):
 
                 # User-Datensatz laden
                 await cur.execute(
-                    "SELECT user_xp, user_level FROM levelsystem WHERE client_id = (%s) AND guild_id = (%s)",
+                    "SELECT user_xp, user_level FROM level_users WHERE user_id = (%s) AND guild_id = (%s)",
                     (member.id, interaction.guild.id)
                 )
                 row = await cur.fetchone()
@@ -1541,7 +1413,7 @@ class levelsystem(commands.Cog):
                 new_xp = max(1, min(int(xp), max_xp_in_level))
 
                 await cur.execute(
-                    "UPDATE levelsystem SET user_xp = (%s) WHERE client_id = (%s) AND guild_id = (%s)",
+                    "UPDATE level_users SET user_xp = (%s) WHERE user_id = (%s) AND guild_id = (%s)",
                     (new_xp, member.id, interaction.guild.id)
                 )
 
