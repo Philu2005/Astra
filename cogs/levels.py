@@ -843,7 +843,8 @@ class Level(app_commands.Group):
                         ephemeral=True
                     )
                 xp_start, lvl_start = row
-                xp_end = 5.5 * (lvl_start ** 2) + 30 * lvl_start
+                # Verwende die zentrale Progressionsfunktion, damit Level 0 nie 0 als Nenner ergibt
+                xp_end = max(1, xp_required_for_level(int(lvl_start)))
 
                 await cur.execute(
                     "SELECT style FROM levelstyle WHERE guild_id=%s AND client_id=%s",
@@ -972,7 +973,8 @@ class Level(app_commands.Group):
                 )
                 row = await cur.fetchone()
                 xp_start, lvl_start = row if row else (0, 0)
-                xp_end = 5.5 * (lvl_start ** 2) + 30 * lvl_start
+                # Auch in der Vorschau konsistent die Progressionsfunktion nutzen
+                xp_end = max(1, xp_required_for_level(int(lvl_start)))
 
                 await cur.execute(
                     "SELECT user_id FROM level_users WHERE guild_id=%s ORDER BY user_level DESC, user_xp DESC",
