@@ -4759,6 +4759,24 @@ def put_levels_status(guild_id: int):
     return jsonify(success=True, enabled=enabled), 200
 
 
+@api_bp.route("/guilds/<int:guild_id>/levels/status", methods=["GET"])
+@require_service_auth
+def get_levels_status(guild_id: int):
+    """Liefert den aktuellen Levelsystem-Status. Wenn kein Eintrag existiert,
+    werden Standardwerte (disabled/0) gestreamt.
+    """
+    _, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+    try:
+        status_val = api_db.run_coro(_load_level_status_async(pool, guild_id), timeout=5.0)
+        enabled = bool(int(status_val or 0))
+    except Exception:
+        logger.exception("Failed to load levels status for guild %s", guild_id)
+        return jsonify(success=False, error="Failed to load status"), 500
+    return jsonify(success=True, enabled=enabled, status=int(enabled)), 200
+
+
 @api_bp.route("/guilds/<int:guild_id>/levels/config", methods=["PUT"])
 @require_service_auth
 def put_levels_config(guild_id: int):
@@ -4771,6 +4789,24 @@ def put_levels_config(guild_id: int):
     except Exception:
         logger.exception("Failed to update level config for guild %s", guild_id)
         return jsonify(success=False, error="Failed to update config"), 500
+    return jsonify(success=True, config=cfg), 200
+
+
+@api_bp.route("/guilds/<int:guild_id>/levels/config", methods=["GET"])
+@require_service_auth
+def get_levels_config(guild_id: int):
+    """Liefert die aktuelle Level-Konfiguration. Fehlen Werte in der DB,
+    werden sinnvolle Standardwerte (xp_boost=false, xp_multiplier=1.0,
+    channel_type="Last Channel", level_message=None) zurückgegeben.
+    """
+    _, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+    try:
+        cfg = api_db.run_coro(_load_level_config_async(pool, guild_id), timeout=6.0)
+    except Exception:
+        logger.exception("Failed to load level config for guild %s", guild_id)
+        return jsonify(success=False, error="Failed to load config"), 500
     return jsonify(success=True, config=cfg), 200
 
 
