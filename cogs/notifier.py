@@ -155,9 +155,11 @@ def _fit_description_for_embed(embed_title: str, description: str, fields: Dict[
 class Notifier(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
-        if not hasattr(bot, "pool") or not isinstance(bot.pool, aiomysql.Pool):
-            raise RuntimeError("Dieses Cog erwartet einen globalen aiomysql-Pool in bot.pool")
-        self.pool: aiomysql.Pool = bot.pool
+        # Akzeptiere sowohl einen echten aiomysql.Pool als auch einen Proxy mit acquire()
+        # (z. B. utils.database.PoolProxy), damit alte Referenzen weiterhin funktionieren.
+        if not hasattr(bot, "pool") or not hasattr(bot.pool, "acquire"):
+            raise RuntimeError("Dieses Cog erwartet einen globalen aiomysql-Pool (oder kompatiblen Proxy) in bot.pool")
+        self.pool = bot.pool
         self.http: Optional[aiohttp.ClientSession] = None
         self._webhook_cache: Dict[Tuple[int, int], discord.Webhook] = {}
         self._twitch_token: Optional[str] = None
