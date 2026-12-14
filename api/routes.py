@@ -4580,3 +4580,259 @@ def post_personalization_reset(guild_id: int):
         reset_results["banner"] = {"applied": False, "error": "IPC unavailable"}
 
     return jsonify(success=True, reset_results=reset_results), 200
+
+
+# ---------------------------------------------
+# Levelsystem: Status, Rank, Leaderboard, Config, Styles, Rollen
+# ---------------------------------------------
+
+
+async def _load_level_status_async(pool, guild_id: int) -> int:
+    async with pool.acquire() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute("SELECT status FROM levelsystem WHERE guild_id=%s", (guild_id,))
+            row = await cur.fetchone()
+            return int(row[0]) if row else 0
+
+
+async def _set_level_status_async(pool, guild_id: int, enabled: bool) -> None:
+    async with pool.acquire() as conn:
+        async with conn.cursor() as cur:
+            val = 1 if enabled else 0
+            await cur.execute(
+                "INSERT INTO levelsystem (guild_id, status) VALUES (%s, %s) ON DUPLICATE KEY UPDATE status=VALUES(status)",
+                (guild_id, val)
+            )
+
+
+async def _load_level_config_async(pool, guild_id: int) -> dict:
+    async with pool.acquire() as conn:
+        async with conn.cursor() as cur:
+            # XP Boost / Multiplier
+            await cur.execute("SELECT xp FROM levelxp WHERE guildID=%s", (guild_id,))
+            r1 = await cur.fetchone()
+            xp_multiplier = float(r1[0]) if r1 else 1.0
+            xp_boost = bool(r1 is not None)
+            # Channel Type
+            await cur.execute("SELECT type FROM levelchannel WHERE guildID=%s", (guild_id,))
+            r2 = await cur.fetchone()
+            channel_type = r2[0] if r2 else "Last Channel"
+            # Level Nachricht
+            await cur.execute("SELECT message FROM levelmsg WHERE guildID=%s", (guild_id,))
+            r3 = await cur.fetchone()
+            level_message = r3[0] if r3 else None
+            return {
+                "xp_boost": xp_boost,
+                "xp_multiplier": xp_multiplier,
+                "channel_type": channel_type,
+                "level_message": level_message,
+            }
+
+
+async def _save_level_config_async(pool, guild_id: int, cfg: dict) -> dict:
+    async with pool.acquire() as conn:
+        async with conn.cursor() as cur:
+            # xp_boost / xp_multiplier
+            if "xp_boost" in cfg or "xp_multiplier" in cfg:
+                xp_boost = bool(cfg.get("xp_boost", cfg.get("xp_boost_enabled", False)))
+                xp_multiplier = float(cfg.get("xp_multiplier", 1.0))
+                # Reset
+                await cur.execute("DELETE FROM levelxp WHERE guildID=%s", (guild_id,))
+                if xp_boost:
+                    await cur.execute("INSERT INTO levelxp (guildID, xp) VALUES (%s, %s)", (guild_id, xp_multiplier))
+            # channel_type
+            if "channel_type" in cfg:
+                await cur.execute("DELETE FROM levelchannel WHERE guildID=%s", (guild_id,))
+                await cur.execute("INSERT INTO levelchannel (guildID, type) VALUES (%s, %s)", (guild_id, str(cfg.get("channel_type") or "Last Channel")))
+            # level_message
+            if "level_message" in cfg:
+                await cur.execute("DELETE FROM levelmsg WHERE guildID=%s", (guild_id,))
+                msg = cfg.get("level_message")
+                if msg is not None and msg != "":
+                    await cur.execute("INSERT INTO levelmsg (guildID, message) VALUES (%s, %s)", (guild_id, str(msg)))
+    return await _load_level_config_async(pool, guild_id)
+
+
+async def _add_level_role_async(pool, guild_id: int, role_id: int, level_req: int) -> None:
+    async with pool.acquire() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "INSERT INTO levelroles (guildID, roleID, levelreq) VALUES (%s, %s, %s)",
+                (guild_id, role_id, level_req)
+            )
+
+
+async def _delete_level_role_async(pool, guild_id: int, role_id: int | None = None, level_req: int | None = None) -> int:
+    if role_id is None and level_req is None:
+        return 0
+    async with pool.acquire() as conn:
+        async with conn.cursor() as cur:
+            if role_id is not None and level_req is not None:
+                await cur.execute("DELETE FROM levelroles WHERE guildID=%s AND roleID=%s AND levelreq=%s", (guild_id, role_id, level_req))
+            elif role_id is not None:
+                await cur.execute("DELETE FROM levelroles WHERE guildID=%s AND roleID=%s", (guild_id, role_id))
+            else:
+                await cur.execute("DELETE FROM levelroles WHERE guildID=%s AND levelreq=%s", (guild_id, level_req))
+            return cur.rowcount or 0  # type: ignore
+
+
+async def _set_user_style_async(pool, guild_id: int, user_id: int, style: str) -> None:
+    async with pool.acquire() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "INSERT INTO levelstyle (guild_id, client_id, style) VALUES (%s, %s, %s) ON DUPLICATE KEY UPDATE style=VALUES(style)",
+                (guild_id, user_id, style)
+            )
+
+
+def _require_guild_perm_and_pool(guild_id: int):
+    """Hilfsfunktion: prüft user_id, Guild, Berechtigungen (manage_guild/Admin) und liefert DB‑Pool.
+
+    Rückgabe: (user_id, pool, error_response|None)
+    """
+    if not is_bot_ready():
+        return None, None, (jsonify(success=False, error="Service not ready"), 503)
+
+    raw_user_id = request.args.get("user_id") or request.headers.get("X-User-ID")
+    if not raw_user_id:
+        return None, None, (jsonify(success=False, error="Missing required parameter: user_id"), 400)
+    user_id = validate_user_id(raw_user_id)
+    if user_id is None:
+        return None, None, (jsonify(success=False, error="Invalid user_id format"), 400)
+
+    cache = get_guild_cache()
+    guild = cache.get(guild_id)
+    if not guild:
+        return None, None, (jsonify(success=False, error="Server not found"), 404)
+
+    perm_info = check_user_guild_permissions(None, guild, user_id, allow_api_fetch=False)
+    if perm_info is None:
+        return None, None, (jsonify(success=False, error="Forbidden: Insufficient permissions"), 403)
+
+    pool = api_db.get_pool()
+    if pool is None:
+        return None, None, (jsonify(success=False, error="Service temporarily unavailable"), 503)
+    return user_id, pool, None
+
+
+def _require_member_and_pool_basic(guild_id: int):
+    """Wie _require_guild_perm_and_pool, aber ohne Manage‑Rechtepflicht (nur Mitgliedschaft)."""
+    if not is_bot_ready():
+        return None, None, (jsonify(success=False, error="Service not ready"), 503)
+
+    raw_user_id = request.args.get("user_id") or request.headers.get("X-User-ID")
+    if not raw_user_id:
+        return None, None, (jsonify(success=False, error="Missing required parameter: user_id"), 400)
+    user_id = validate_user_id(raw_user_id)
+    if user_id is None:
+        return None, None, (jsonify(success=False, error="Invalid user_id format"), 400)
+
+    cache = get_guild_cache()
+    guild = cache.get(guild_id)
+    if not guild:
+        return None, None, (jsonify(success=False, error="Server not found"), 404)
+
+    # Nur Mitgliedschaft prüfen (kein Manage‑Zwang)
+    perm_info = check_user_guild_permissions(None, guild, user_id, allow_api_fetch=False)
+    if perm_info is None:
+        return None, None, (jsonify(success=False, error="Forbidden: Insufficient permissions"), 403)
+
+    pool = api_db.get_pool()
+    if pool is None:
+        return None, None, (jsonify(success=False, error="Service temporarily unavailable"), 503)
+    return user_id, pool, None
+
+
+@api_bp.route("/guilds/<int:guild_id>/levels/status", methods=["PUT"])
+@require_service_auth
+def put_levels_status(guild_id: int):
+    user_id, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+    payload = request.get_json(silent=True) or {}
+    enabled = bool(payload.get("enabled", False))
+    try:
+        api_db.run_coro(_set_level_status_async(pool, guild_id, enabled), timeout=5.0)
+    except Exception:
+        logger.exception("Failed to update levels status for guild %s", guild_id)
+        return jsonify(success=False, error="Failed to update status"), 500
+    return jsonify(success=True, enabled=enabled), 200
+
+
+@api_bp.route("/guilds/<int:guild_id>/levels/config", methods=["PUT"])
+@require_service_auth
+def put_levels_config(guild_id: int):
+    _, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+    payload = request.get_json(silent=True) or {}
+    try:
+        cfg = api_db.run_coro(_save_level_config_async(pool, guild_id, payload), timeout=8.0)
+    except Exception:
+        logger.exception("Failed to update level config for guild %s", guild_id)
+        return jsonify(success=False, error="Failed to update config"), 500
+    return jsonify(success=True, config=cfg), 200
+
+
+@api_bp.route("/guilds/<int:guild_id>/levels/style/<int:user_id>", methods=["PUT"])
+@require_service_auth
+def put_user_style(guild_id: int, user_id: int):
+    _, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+    payload = request.get_json(silent=True) or {}
+    style = (payload.get("style") or "").strip()
+    if not style:
+        return jsonify(success=False, error="style required"), 400
+    try:
+        api_db.run_coro(_set_user_style_async(pool, guild_id, user_id, style), timeout=6.0)
+    except Exception:
+        logger.exception("Failed to set user style for guild %s user %s", guild_id, user_id)
+        return jsonify(success=False, error="Failed to set style"), 500
+    return jsonify(success=True, style=style), 200
+
+
+@api_bp.route("/guilds/<int:guild_id>/levels/roles", methods=["POST"])
+@require_service_auth
+def post_level_role(guild_id: int):
+    _, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+    payload = request.get_json(silent=True) or {}
+    role_id = validate_user_id(payload.get("role_id"))
+    try:
+        level = int(payload.get("level"))
+    except Exception:
+        level = None
+    if not role_id or level is None or level < 0:
+        return jsonify(success=False, error="Invalid input"), 400
+    try:
+        api_db.run_coro(_add_level_role_async(pool, guild_id, role_id, level), timeout=6.0)
+    except Exception:
+        logger.exception("Failed to add level role for guild %s", guild_id)
+        return jsonify(success=False, error="Failed to add role"), 500
+    return jsonify(success=True), 200
+
+
+@api_bp.route("/guilds/<int:guild_id>/levels/roles", methods=["DELETE"])
+@require_service_auth
+def delete_level_role(guild_id: int):
+    _, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+    payload = request.get_json(silent=True) or {}
+    role_id = payload.get("role_id")
+    level = payload.get("level")
+    rid = validate_user_id(role_id) if role_id is not None else None
+    try:
+        lvl = int(level) if level is not None else None
+    except Exception:
+        lvl = None
+    if rid is None and lvl is None:
+        return jsonify(success=False, error="Must provide role_id or level"), 400
+    try:
+        deleted = api_db.run_coro(_delete_level_role_async(pool, guild_id, rid, lvl), timeout=6.0)
+    except Exception:
+        logger.exception("Failed to delete level role for guild %s", guild_id)
+        return jsonify(success=False, error="Failed to delete role"), 500
+    return jsonify(success=True, deleted=int(deleted)), 200

@@ -95,6 +95,7 @@ class Astra(commands.Bot):
         self.task2 = False
         self.watcher = None
         self.pool = None
+        self.db_manager = None
         self.is_connecting = False
         self.bot_ready = False
         self.branding_task = None
@@ -150,7 +151,12 @@ class Astra(commands.Bot):
             self.loop.create_task(self.clear_automod_cache_task())
 
             # 1. Datenbank verbinden
-            await self.connect_db()
+            # Verwende gemeinsame Database-Utility, wartet automatisch auf MySQL
+            from utils.database import DatabaseManager
+            self.db_manager = DatabaseManager.from_env(profile="bot")
+            await self.db_manager.start()
+            # Pool-Proxy bereitstellen, damit Cogs weiterhin self.pool nutzen können
+            self.pool = self.db_manager.pool_proxy
             await self.init_tables()
 
             # 2. Cogs laden
@@ -236,81 +242,25 @@ class Astra(commands.Bot):
                 logging.info("[Top.gg] Webhook wurde beendet.")
 
         finally:
+            # Datenbank-Manager sauber stoppen
+            try:
+                if getattr(self, "db_manager", None):
+                    await self.db_manager.stop()
+            except Exception:
+                pass
+            self.pool = None
             await super().close()
 
 
     async def keep_db_alive(self):
-        """Überprüft regelmäßig die MySQL-Verbindung und hält den DB-Pool funktionsfähig."""
-        while not self.is_closed():
-            try:
-                if self.pool is None:
-                    logging.warning("⚠️ DB-Pool ist nicht verfügbar. Warte 10 Sekunden...")
-                    await asyncio.sleep(10)
-                    continue
-
-                async with self.pool.acquire() as conn:
-                    async with conn.cursor() as cur:
-                        await cur.execute("SELECT 1")
-                        await cur.fetchone()
-
-                logging.debug("💚 DB-Healthcheck erfolgreich")
-
-            except asyncio.CancelledError:
-                logging.info("🛑 DB-Healthcheck-Task wurde beendet.")
-                raise
-
-            except Exception as e:
-                logging.error(
-                    f"❌ DB-Healthcheck fehlgeschlagen: {type(e).__name__}: {e}",
-                    exc_info=True
-                )
-
-                # Pool schließen und komplett neu aufbauen
-                try:
-                    if self.pool is not None:
-                        self.pool.close()
-                        await self.pool.wait_closed()
-                        self.pool = None
-
-                    logging.warning("🔄 Versuche, die DB-Verbindung neu aufzubauen...")
-                    await asyncio.sleep(5)
-
-                    await self.connect_db()
-                    logging.info("✅ DB-Verbindung erfolgreich wiederhergestellt.")
-
-                except asyncio.CancelledError:
-                    raise
-
-                except Exception as reconnect_error:
-                    logging.error(
-                        f"❌ Wiederherstellung der DB-Verbindung fehlgeschlagen: "
-                        f"{type(reconnect_error).__name__}: {reconnect_error}",
-                        exc_info=True
-                    )
-
-                    # Nicht sofort spammen/retryen
-                    await asyncio.sleep(30)
-                    continue
-
-            await asyncio.sleep(120)
+        """Veraltet: Die neue Database-Utility übernimmt Health/Recovery automatisch."""
+        logging.info("[DATABASE][BOT] keep_db_alive() ist durch die zentrale Utility ersetzt.")
+        await asyncio.sleep(0)
 
     async def connect_db(self):
-        """Stellt den DB-Pool her und speichert ihn in self.pool"""
-        self.pool = await aiomysql.create_pool(  # type: ignore
-            host=host,
-            port=3306,
-            user=benutzer,
-            password=password_db,
-            db=db_name,
-            autocommit=True,
-            pool_recycle=3600,
-            connect_timeout=5,
-            maxsize=50,
-        )
-        logging.info("")
-        logging.info("")
-        logging.info("──────────────── 🗄️ DATABASE ────────────────")
-        logging.info("✅ DB-Verbindung erfolgreich")
+        """Veraltet: Der Verbindungsaufbau erfolgt nun über die Database-Utility in setup_hook."""
+        logging.info("[DATABASE][BOT] connect_db() ist durch die zentrale Utility ersetzt.")
+        await asyncio.sleep(0)
 
     async def init_tables(self):
         """Initialisiert die Datenbank, führt einen Healthcheck aus und stellt offene Vote-Reminder wieder her."""
