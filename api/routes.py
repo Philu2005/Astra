@@ -768,6 +768,82 @@ def get_user_servers():
     return jsonify(success=True, count=len(user_servers), servers=user_servers), 200
 
 
+@api_bp.route("/servers/public", methods=["GET"])
+@require_service_auth
+def get_public_servers():
+    """Gibt eine öffentliche Liste aller Discord-Server zurück, auf denen der Bot aktiv ist.
+
+    Authentifizierung erfolgt ausschließlich über den internen API‑Key (Bearer Token).
+    Es ist kein user_id Parameter erforderlich.
+
+    Antwortformat:
+    {
+      "servers": [
+        { "id": "...", "name": "...", "icon": "a_..."|null, "member_count": 123 }
+      ]
+    }
+    """
+    # Prüfe, ob die Guild-Daten bereit und frisch sind
+    server_data_ready, error = _get_server_data_state()
+    if not server_data_ready:
+        return jsonify(success=False, error=error), 503
+
+    # Optionales Limit aus Konfiguration, Default im empfohlenen Bereich 20–30
+    try:
+        limit = int(current_app.config.get("PUBLIC_SERVERS_LIMIT", 24))
+        if limit <= 0:
+            limit = 24
+    except Exception:
+        limit = 24
+
+    cache = get_guild_cache()
+    guilds_list = list(cache.values())
+
+    # Minimale Projektion der benötigten Felder je Guild
+    servers = []
+    for g in guilds_list:
+        try:
+            if isinstance(g, dict):
+                gid = str(g.get("id", "")).strip()
+                name = g.get("name", "")
+                icon = g.get("icon")
+                member_count = g.get("member_count")
+            else:
+                gid = str(getattr(g, "id", "")).strip()
+                name = getattr(g, "name", "")
+                icon_obj = getattr(g, "icon", None)
+                icon = icon_obj.key if icon_obj else None
+                member_count = getattr(g, "member_count", None)
+
+            # Nur Guilds mit valider ID und Name berücksichtigen
+            if not gid or not isinstance(name, str) or name == "":
+                continue
+
+            # member_count als Zahl behandeln; fehlend -> 0
+            try:
+                mc = int(member_count) if member_count is not None else 0
+            except Exception:
+                mc = 0
+
+            servers.append({
+                "id": gid,
+                "name": name,
+                "icon": icon if (isinstance(icon, str) and icon.strip()) else None,
+                "member_count": mc,
+            })
+        except Exception as e:
+            logger.error(f"Fehler beim Serialisieren einer Guild für /servers/public: {e}")
+            continue
+
+    # Nach member_count absteigend sortieren und begrenzen
+    servers.sort(key=lambda s: s.get("member_count", 0), reverse=True)
+    if limit is not None:
+        servers = servers[:limit]
+
+    # Gemäß Vorgabe KEIN success/count Wrapper – nur { "servers": [...] }
+    return jsonify(servers=servers), 200
+
+
 @api_bp.route("/servers/<int:guild_id>", methods=["GET"])
 @require_service_auth
 def get_server_detail(guild_id: int):
