@@ -610,6 +610,107 @@ class BotIPC:
             logger.exception("IPC channels handler error")
             return web.json_response({"success": False, "code": "channels_failed"}, status=500)
 
+    # =============================
+    #            Notifier
+    # =============================
+
+    async def _handle_notifier_subscribe(self, request: web.Request) -> web.Response:
+        if not self._auth(request):
+            return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+        data = await self._json(request)
+        try:
+            guild_id = int(data.get("guild_id"))
+            platform = str(data.get("platform") or "").lower()
+            channel_id = int(data.get("channel_id"))
+            content_id = (data.get("content_id") or "").strip()
+            ping_role_id = data.get("ping_role_id")
+            ping_role_id = int(ping_role_id) if ping_role_id is not None else None
+            if platform not in {"youtube", "twitch"} or not content_id:
+                return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+            cog = self.bot.get_cog("Notifier")
+            if cog is None:
+                return web.json_response({"success": False, "code": "cog_unavailable"}, status=503)
+            # YouTube: Kanal-ID ggf. auflösen
+            if platform == "youtube":
+                try:
+                    yt_id = await cog._resolve_youtube_channel_id(content_id)
+                    content_id = yt_id or content_id
+                except Exception:
+                    pass
+            await cog.subscribe(guild_id, platform, channel_id, content_id, ping_role_id)
+            await cog.set_enabled(guild_id, platform, True)
+            return web.json_response({"success": True}, status=200)
+        except Exception:
+            logger.exception("IPC notifier subscribe failed")
+            return web.json_response({"success": False, "code": "subscribe_failed"}, status=500)
+
+    async def _handle_notifier_unsubscribe(self, request: web.Request) -> web.Response:
+        if not self._auth(request):
+            return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+        data = await self._json(request)
+        try:
+            guild_id = int(data.get("guild_id"))
+            platform = str(data.get("platform") or "").lower()
+            channel_id = int(data.get("channel_id"))
+            content_id = (data.get("content_id") or "").strip()
+            if platform not in {"youtube", "twitch"} or not content_id:
+                return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+            cog = self.bot.get_cog("Notifier")
+            if cog is None:
+                return web.json_response({"success": False, "code": "cog_unavailable"}, status=503)
+            deleted = await cog.delete_subscription(guild_id, platform, channel_id, content_id)
+            return web.json_response({"success": True, "deleted": int(deleted)}, status=200)
+        except Exception:
+            logger.exception("IPC notifier unsubscribe failed")
+            return web.json_response({"success": False, "code": "unsubscribe_failed"}, status=500)
+
+    async def _handle_notifier_list(self, request: web.Request) -> web.Response:
+        if not self._auth(request):
+            return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+        data = await self._json(request)
+        try:
+            guild_id = int(data.get("guild_id"))
+            async with self.bot.pool.acquire() as conn, conn.cursor() as cur:
+                await cur.execute(
+                    "SELECT discord_channel_id, platform, content_id, ping_role_id, last_item_id, last_sent_at FROM subscriptions WHERE guild_id=%s",
+                    (str(guild_id),),
+                )
+                rows = await cur.fetchall()
+            out = []
+            for row in rows:
+                ch_id, platform, content_id, ping_role_id, last_item_id, last_sent_at = row
+                out.append({
+                    "channel_id": str(ch_id),
+                    "platform": platform,
+                    "content_id": content_id,
+                    "ping_role_id": str(ping_role_id) if ping_role_id else None,
+                    "last_item_id": last_item_id,
+                    "last_sent_at": int(getattr(last_sent_at, "timestamp", lambda: 0)()) if last_sent_at else None,
+                })
+            return web.json_response({"success": True, "subscriptions": out}, status=200)
+        except Exception:
+            logger.exception("IPC notifier list failed")
+            return web.json_response({"success": False, "code": "list_failed"}, status=500)
+
+    async def _handle_notifier_enable(self, request: web.Request) -> web.Response:
+        if not self._auth(request):
+            return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+        data = await self._json(request)
+        try:
+            guild_id = int(data.get("guild_id"))
+            platform = str(data.get("platform") or "").lower()
+            enabled = bool(data.get("enabled", True))
+            if platform not in {"youtube", "twitch"}:
+                return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+            cog = self.bot.get_cog("Notifier")
+            if cog is None:
+                return web.json_response({"success": False, "code": "cog_unavailable"}, status=503)
+            await cog.set_enabled(guild_id, platform, enabled)
+            return web.json_response({"success": True}, status=200)
+        except Exception:
+            logger.exception("IPC notifier enable failed")
+            return web.json_response({"success": False, "code": "enable_failed"}, status=500)
+
     # ------ Giveaways: class-level handlers (v2) ------
 
     async def _handle_gw_create2(self, request: web.Request) -> web.Response:
