@@ -56,6 +56,14 @@ from api.personalization_services import (
     reset_personalization as svc_reset_pers,
 )
 from api.upload_utils import safe_save_guild_image, safe_delete_file, MAX_IMAGE_BYTES, ALLOWED_IMG_TYPES
+from api.message_services import (
+    load_welcome_config as svc_load_welcome,
+    save_welcome_config as svc_save_welcome,
+    delete_welcome_config as svc_delete_welcome,
+    load_leave_config as svc_load_leave,
+    save_leave_config as svc_save_leave,
+    delete_leave_config as svc_delete_leave,
+)
 
 
 # =============================
@@ -4948,3 +4956,1179 @@ def delete_level_role(guild_id: int):
         logger.exception("Failed to delete level role for guild %s", guild_id)
         return jsonify(success=False, error="Failed to delete role"), 500
     return jsonify(success=True, deleted=int(deleted)), 200
+
+
+# =============================
+#   Welcome & Leave
+# =============================
+
+
+@api_bp.route("/messages/<int:guild_id>/welcome", methods=["GET"])
+@require_service_auth
+def get_welcome_config(guild_id: int):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+    _, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+    try:
+        cfg = api_db.run_coro(svc_load_welcome(pool, guild_id), timeout=5.0)
+    except Exception:
+        logger.exception("Failed to load welcome config for guild %s", guild_id)
+        return jsonify(success=False, error="Failed to load"), 500
+    return jsonify(success=True, data=cfg), 200
+
+
+@api_bp.route("/messages/<int:guild_id>/welcome", methods=["PUT", "PATCH"]) 
+@require_service_auth
+def put_welcome_config(guild_id: int):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+    _, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+    payload = request.get_json(silent=True) or {}
+    try:
+        channel_id = int(payload.get("channel_id"))
+    except Exception:
+        return jsonify(success=False, error="Invalid channel_id"), 400
+    message = payload.get("message")
+    mode = (payload.get("mode") or "").lower()
+    if mode not in ("banner", "embed"):
+        return jsonify(success=False, error="Invalid mode; must be 'banner' or 'embed'"), 400
+    try:
+        api_db.run_coro(svc_save_welcome(pool, guild_id, channel_id=channel_id, message=message, mode=mode), timeout=6.0)
+    except ValueError as e:
+        return jsonify(success=False, error=str(e)), 400
+    except Exception:
+        logger.exception("Failed to save welcome config for guild %s", guild_id)
+        return jsonify(success=False, error="Failed to save"), 500
+    return jsonify(success=True), 200
+
+
+@api_bp.route("/messages/<int:guild_id>/welcome", methods=["DELETE"]) 
+@require_service_auth
+def delete_welcome_config(guild_id: int):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+    _, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+    try:
+        api_db.run_coro(svc_delete_welcome(pool, guild_id), timeout=5.0)
+    except Exception:
+        logger.exception("Failed to delete welcome config for guild %s", guild_id)
+        return jsonify(success=False, error="Failed to delete"), 500
+    return jsonify(success=True), 200
+
+
+@api_bp.route("/messages/<int:guild_id>/welcome/test", methods=["POST"]) 
+@require_service_auth
+def post_welcome_test(guild_id: int):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+    _, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+    payload = request.get_json(silent=True) or {}
+    try:
+        channel_id = int(payload.get("channel_id")) if payload.get("channel_id") is not None else None
+    except Exception:
+        return jsonify(success=False, error="Invalid channel_id"), 400
+    message = payload.get("message")
+    mode = (payload.get("mode") or "").lower() if payload.get("mode") is not None else None
+
+    # Fallback auf gespeicherte Konfiguration
+    try:
+        cfg = api_db.run_coro(svc_load_welcome(pool, guild_id), timeout=5.0)
+    except Exception:
+        cfg = {"enabled": False}
+    if channel_id is None:
+        channel_id = cfg.get("channel_id")
+    if mode is None:
+        mode = (cfg.get("mode") or "embed")
+    if not channel_id:
+        return jsonify(success=False, error="No channel configured"), 400
+
+    # Preview senden (best‑effort, ohne Platzhalter‑Expansion)
+    async def _send_preview():
+        bot = get_bot_instance()
+        guild = bot.get_guild(guild_id) if bot else None
+        if not guild:
+            return False, "Guild not available"
+        ch = guild.get_channel(channel_id)
+        if not ch:
+            return False, "Channel not found"
+        try:
+            if mode == "embed":
+                emb = discord.Embed(title="👋 Willkommen (Vorschau)", description=(message or ""))
+                await ch.send(embed=emb)
+            else:
+                # Banner‑Modus: einfache Textvorschau, da Bildgenerierung Cog‑intern ist
+                await ch.send(content=(message or "Willkommens‑Banner Vorschau"))
+            return True, None
+        except Exception as e:
+            return False, str(e)
+
+    try:
+        ok, err_txt = submit_bot_task(_send_preview(), timeout=8.0)
+    except Exception as e:
+        ok, err_txt = False, str(e)
+    return jsonify(success=bool(ok), error=err_txt), (200 if ok else 500)
+
+
+@api_bp.route("/messages/<int:guild_id>/leave", methods=["GET"]) 
+@require_service_auth
+def get_leave_config(guild_id: int):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+    _, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+    try:
+        cfg = api_db.run_coro(svc_load_leave(pool, guild_id), timeout=5.0)
+    except Exception:
+        logger.exception("Failed to load leave config for guild %s", guild_id)
+        return jsonify(success=False, error="Failed to load"), 500
+    return jsonify(success=True, data=cfg), 200
+
+
+@api_bp.route("/messages/<int:guild_id>/leave", methods=["PUT", "PATCH"]) 
+@require_service_auth
+def put_leave_config(guild_id: int):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+    _, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+    payload = request.get_json(silent=True) or {}
+    try:
+        channel_id = int(payload.get("channel_id"))
+    except Exception:
+        return jsonify(success=False, error="Invalid channel_id"), 400
+    message = payload.get("message")
+    try:
+        api_db.run_coro(svc_save_leave(pool, guild_id, channel_id=channel_id, message=message), timeout=6.0)
+    except Exception:
+        logger.exception("Failed to save leave config for guild %s", guild_id)
+        return jsonify(success=False, error="Failed to save"), 500
+    return jsonify(success=True), 200
+
+
+@api_bp.route("/messages/<int:guild_id>/leave", methods=["DELETE"]) 
+@require_service_auth
+def delete_leave_config(guild_id: int):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+    _, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+    try:
+        api_db.run_coro(svc_delete_leave(pool, guild_id), timeout=5.0)
+    except Exception:
+        logger.exception("Failed to delete leave config for guild %s", guild_id)
+        return jsonify(success=False, error="Failed to delete"), 500
+    return jsonify(success=True), 200
+
+
+@api_bp.route("/messages/<int:guild_id>/leave/test", methods=["POST"]) 
+@require_service_auth
+def post_leave_test(guild_id: int):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+    _, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+    payload = request.get_json(silent=True) or {}
+    try:
+        channel_id = int(payload.get("channel_id")) if payload.get("channel_id") is not None else None
+    except Exception:
+        return jsonify(success=False, error="Invalid channel_id"), 400
+    message = payload.get("message")
+
+    # Fallback auf gespeicherte Konfiguration
+    try:
+        cfg = api_db.run_coro(svc_load_leave(pool, guild_id), timeout=5.0)
+    except Exception:
+        cfg = {"enabled": False}
+    if channel_id is None:
+        channel_id = cfg.get("channel_id")
+    if not channel_id:
+        return jsonify(success=False, error="No channel configured"), 400
+
+    async def _send_preview():
+        bot = get_bot_instance()
+        guild = bot.get_guild(guild_id) if bot else None
+        if not guild:
+            return False, "Guild not available"
+        ch = guild.get_channel(channel_id)
+        if not ch:
+            return False, "Channel not found"
+        try:
+            emb = discord.Embed(title="👋 Abschied (Vorschau)", description=(message or ""))
+            await ch.send(embed=emb)
+            return True, None
+        except Exception as e:
+            return False, str(e)
+
+    try:
+        ok, err_txt = submit_bot_task(_send_preview(), timeout=8.0)
+    except Exception as e:
+        ok, err_txt = False, str(e)
+    return jsonify(success=bool(ok), error=err_txt), (200 if ok else 500)
+
+
+# =============================
+#           Giveaways
+# =============================
+
+
+@api_bp.route("/giveaways/<int:guild_id>/active", methods=["GET"]) 
+@require_service_auth
+def list_giveaways_active(guild_id: int):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+    _, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+    try:
+        res = _ipc_request("/ipc/giveaways/list", {"guild_id": guild_id, "include_ended": False})
+    except Exception:
+        logger.exception("IPC list giveaways failed (active) for guild %s", guild_id)
+        return jsonify(success=False, error="IPC unavailable"), 503
+    return jsonify(res), 200 if res.get("success") else 500
+
+
+@api_bp.route("/giveaways/<int:guild_id>/ended", methods=["GET"]) 
+@require_service_auth
+def list_giveaways_ended(guild_id: int):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+    _, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+    try:
+        res = _ipc_request("/ipc/giveaways/list", {"guild_id": guild_id, "include_ended": True})
+    except Exception:
+        logger.exception("IPC list giveaways failed (ended) for guild %s", guild_id)
+        return jsonify(success=False, error="IPC unavailable"), 503
+    return jsonify(res), 200 if res.get("success") else 500
+
+
+@api_bp.route("/giveaways/<int:guild_id>", methods=["POST"]) 
+@require_service_auth
+def create_giveaway(guild_id: int):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+    _, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+    payload = request.get_json(silent=True) or {}
+    try:
+        channel_id = int(payload.get("channel_id"))
+        prize = (payload.get("prize") or "").strip()
+        winners = int(payload.get("winners") or 1)
+        duration_seconds = int(payload.get("duration_seconds") or 0)
+        ends_at = int(payload.get("ends_at") or 0)
+        role_name = (payload.get("role_name") or None)
+        level = payload.get("level")
+        level = int(level) if level is not None else None
+        messages_required = payload.get("messages_required")
+        messages_required = int(messages_required) if messages_required is not None else None
+    except Exception:
+        return jsonify(success=False, error="Invalid payload"), 400
+    if not channel_id or not prize:
+        return jsonify(success=False, error="channel_id and prize required"), 400
+    req = {
+        "guild_id": guild_id,
+        "channel_id": channel_id,
+        "prize": prize,
+        "winners": winners,
+        "duration_seconds": duration_seconds,
+        "ends_at": ends_at,
+        "role_name": role_name,
+        "level": level,
+        "messages_required": messages_required,
+    }
+    try:
+        res = _ipc_request("/ipc/giveaways/create", req, timeout=10.0)
+    except Exception:
+        logger.exception("IPC create giveaway failed for guild %s", guild_id)
+        return jsonify(success=False, error="IPC unavailable"), 503
+    return jsonify(res), 200 if res.get("success") else 500
+
+
+@api_bp.route("/giveaways/<int:guild_id>/<int:message_id>/end", methods=["POST"]) 
+@require_service_auth
+def end_giveaway(guild_id: int, message_id: int):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+    _, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+    try:
+        res = _ipc_request("/ipc/giveaways/end", {"guild_id": guild_id, "message_id": message_id})
+    except Exception:
+        logger.exception("IPC end giveaway failed for guild %s", guild_id)
+        return jsonify(success=False, error="IPC unavailable"), 503
+    return jsonify(res), 200 if res.get("success") else 500
+
+
+@api_bp.route("/giveaways/<int:guild_id>/<int:message_id>/cancel", methods=["POST"]) 
+@require_service_auth
+def cancel_giveaway(guild_id: int, message_id: int):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+    _, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+    try:
+        res = _ipc_request("/ipc/giveaways/cancel", {"guild_id": guild_id, "message_id": message_id})
+    except Exception:
+        logger.exception("IPC cancel giveaway failed for guild %s", guild_id)
+        return jsonify(success=False, error="IPC unavailable"), 503
+    return jsonify(res), 200 if res.get("success") else 500
+
+
+@api_bp.route("/giveaways/<int:guild_id>/<int:message_id>/reroll", methods=["POST"]) 
+@require_service_auth
+def reroll_giveaway(guild_id: int, message_id: int):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+    _, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+    try:
+        res = _ipc_request("/ipc/giveaways/reroll", {"guild_id": guild_id, "message_id": message_id})
+    except Exception:
+        logger.exception("IPC reroll giveaway failed for guild %s", guild_id)
+        return jsonify(success=False, error="IPC unavailable"), 503
+    return jsonify(res), 200 if res.get("success") else 500
+
+
+@api_bp.route("/giveaways/<int:guild_id>/<int:message_id>", methods=["GET"]) 
+@require_service_auth
+def get_giveaway_detail(guild_id: int, message_id: int):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+    _, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+    try:
+        async def _fetch(pool, gid, mid):
+            async with pool.acquire() as conn:
+                async with conn.cursor() as cur:
+                    await cur.execute(
+                        "SELECT guildID, channelID, messageID, prize, winners, time, ended FROM giveaway_active WHERE messageID=%s AND guildID=%s",
+                        (mid, gid),
+                    )
+                    row = await cur.fetchone()
+                    if not row:
+                        return None, 0
+                    await cur.execute("SELECT COUNT(*) FROM giveaway_entrys WHERE messageID=%s", (mid,))
+                    cnt = (await cur.fetchone())[0]
+                    return row, cnt
+        row, cnt = api_db.run_coro(_fetch(pool, guild_id, message_id), timeout=6.0)
+        if not row:
+            return jsonify(success=False, error="Not found"), 404
+        data = {
+            "guild_id": str(row[0]),
+            "channel_id": str(row[1]),
+            "message_id": str(row[2]),
+            "prize": row[3],
+            "winners": int(row[4]),
+            "ends_at": int(row[5]),
+            "ended": bool(int(row[6])),
+            "entries": int(cnt),
+        }
+        return jsonify(success=True, data=data), 200
+    except Exception:
+        logger.exception("Failed to fetch giveaway detail for guild %s", guild_id)
+        return jsonify(success=False, error="Failed to load"), 500
+
+
+# =============================
+#             Backups
+# =============================
+
+
+@api_bp.route("/backups/<int:guild_id>", methods=["GET"]) 
+@require_service_auth
+def list_backups(guild_id: int):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+    _, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+    try:
+        res = _ipc_request("/ipc/backups/list", {"guild_id": guild_id})
+    except Exception:
+        logger.exception("IPC list backups failed for guild %s", guild_id)
+        return jsonify(success=False, error="IPC unavailable"), 503
+    return jsonify(res), 200 if res.get("success") else 500
+
+
+@api_bp.route("/backups/<int:guild_id>/<code>", methods=["GET"]) 
+@require_service_auth
+def get_backup_detail(guild_id: int, code: str):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+    _, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+    try:
+        res = _ipc_request("/ipc/backups/detail", {"guild_id": guild_id, "code": code})
+    except Exception:
+        logger.exception("IPC backup detail failed for guild %s", guild_id)
+        return jsonify(success=False, error="IPC unavailable"), 503
+    http = 200 if res.get("success") else (404 if res.get("code") == "not_found" else 500)
+    return jsonify(res), http
+
+
+@api_bp.route("/backups/<int:guild_id>", methods=["POST"]) 
+@require_service_auth
+def post_backup_create(guild_id: int):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+    _, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+    try:
+        res = _ipc_request("/ipc/backups/create", {"guild_id": guild_id}, timeout=20.0)
+    except Exception:
+        logger.exception("IPC backup create failed for guild %s", guild_id)
+        return jsonify(success=False, error="IPC unavailable"), 503
+    return jsonify(res), 200 if res.get("success") else 500
+
+
+@api_bp.route("/backups/<int:guild_id>/<code>", methods=["DELETE"]) 
+@require_service_auth
+def delete_backup(guild_id: int, code: str):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+    _, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+    try:
+        res = _ipc_request("/ipc/backups/delete", {"guild_id": guild_id, "code": code})
+    except Exception:
+        logger.exception("IPC backup delete failed for guild %s", guild_id)
+        return jsonify(success=False, error="IPC unavailable"), 503
+    http = 200 if res.get("success") else (404 if res.get("code") == "not_found" else 500)
+    return jsonify(res), http
+
+
+@api_bp.route("/backups/<int:guild_id>/<code>/restore", methods=["POST"]) 
+@require_service_auth
+def post_backup_restore(guild_id: int, code: str):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+    _, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+    payload = request.get_json(silent=True) or {}
+    confirm = bool(payload.get("confirm", False))
+    if not confirm:
+        return jsonify(success=False, error="Confirmation required"), 400
+    try:
+        res = _ipc_request("/ipc/backups/restore", {"guild_id": guild_id, "code": code}, timeout=10.0)
+    except Exception:
+        logger.exception("IPC backup restore failed for guild %s", guild_id)
+        return jsonify(success=False, error="IPC unavailable"), 503
+    return jsonify(res), 200 if res.get("success") else 500
+
+
+@api_bp.route("/backups/<int:guild_id>/status", methods=["GET"]) 
+@require_service_auth
+def get_backup_status(guild_id: int):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+    _, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+    try:
+        res = _ipc_request("/ipc/backups/status", {"guild_id": guild_id})
+    except Exception:
+        logger.exception("IPC backup status failed for guild %s", guild_id)
+        return jsonify(success=False, error="IPC unavailable"), 503
+    return jsonify(res), 200 if res.get("success") else 500
+
+
+# =============================
+#     YouTube & Twitch Notifier
+# =============================
+
+
+@api_bp.route("/notifier/<int:guild_id>/subscriptions", methods=["GET"]) 
+@require_service_auth
+def get_notifier_subscriptions(guild_id: int):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+    _, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+    try:
+        res = _ipc_request("/ipc/notifier/list", {"guild_id": guild_id})
+    except Exception:
+        logger.exception("IPC notifier list failed for guild %s", guild_id)
+        return jsonify(success=False, error="IPC unavailable"), 503
+    return jsonify(res), 200 if res.get("success") else 500
+
+
+@api_bp.route("/notifier/<int:guild_id>/subscriptions", methods=["POST"]) 
+@require_service_auth
+def post_notifier_subscribe(guild_id: int):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+    _, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+    payload = request.get_json(silent=True) or {}
+    try:
+        platform = str(payload.get("platform") or "").lower()
+        channel_id = int(payload.get("channel_id"))
+        content_id = (payload.get("content_id") or "").strip()
+        ping_role_id = payload.get("ping_role_id")
+        ping_role_id = int(ping_role_id) if ping_role_id is not None else None
+    except Exception:
+        return jsonify(success=False, error="Invalid payload"), 400
+    if platform not in {"youtube", "twitch"} or not content_id:
+        return jsonify(success=False, error="Invalid platform or content_id"), 400
+    try:
+        res = _ipc_request(
+            "/ipc/notifier/subscribe",
+            {"guild_id": guild_id, "platform": platform, "channel_id": channel_id, "content_id": content_id, "ping_role_id": ping_role_id},
+        )
+    except Exception:
+        logger.exception("IPC notifier subscribe failed for guild %s", guild_id)
+        return jsonify(success=False, error="IPC unavailable"), 503
+    return jsonify(res), 200 if res.get("success") else 500
+
+
+@api_bp.route("/notifier/<int:guild_id>/subscriptions", methods=["DELETE"]) 
+@require_service_auth
+def delete_notifier_subscription(guild_id: int):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+    _, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+    payload = request.get_json(silent=True) or {}
+    try:
+        platform = str(payload.get("platform") or "").lower()
+        channel_id = int(payload.get("channel_id"))
+        content_id = (payload.get("content_id") or "").strip()
+    except Exception:
+        return jsonify(success=False, error="Invalid payload"), 400
+    if platform not in {"youtube", "twitch"} or not content_id:
+        return jsonify(success=False, error="Invalid platform or content_id"), 400
+    try:
+        res = _ipc_request(
+            "/ipc/notifier/unsubscribe",
+            {"guild_id": guild_id, "platform": platform, "channel_id": channel_id, "content_id": content_id},
+        )
+    except Exception:
+        logger.exception("IPC notifier unsubscribe failed for guild %s", guild_id)
+        return jsonify(success=False, error="IPC unavailable"), 503
+    return jsonify(res), 200 if res.get("success") else 500
+
+
+@api_bp.route("/notifier/<int:guild_id>/platform/<string:platform>/enabled", methods=["POST"]) 
+@require_service_auth
+def post_notifier_enable(guild_id: int, platform: str):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+    _, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+    payload = request.get_json(silent=True) or {}
+    enabled = bool(payload.get("enabled", True))
+    platform = platform.lower()
+    if platform not in {"youtube", "twitch"}:
+        return jsonify(success=False, error="Invalid platform"), 400
+    try:
+        res = _ipc_request(
+            "/ipc/notifier/enable",
+            {"guild_id": guild_id, "platform": platform, "enabled": enabled},
+        )
+    except Exception:
+        logger.exception("IPC notifier enable failed for guild %s", guild_id)
+        return jsonify(success=False, error="IPC unavailable"), 503
+    return jsonify(res), 200 if res.get("success") else 500
+
+
+# =============================
+#        Temporary Voice
+# =============================
+
+
+@api_bp.route("/tempvoice/<int:guild_id>", methods=["GET"]) 
+@require_service_auth
+def get_tempvoice_config(guild_id: int):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+    _, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+    try:
+        status, data = _ipc_request("/ipc/tempvoice/get", {"guild_id": guild_id})
+    except Exception:
+        logger.exception("IPC tempvoice get failed for guild %s", guild_id)
+        return jsonify(success=False, error="IPC unavailable"), 503
+    if status == 200 and isinstance(data, dict):
+        return jsonify(data), 200
+    if status == 404 or (isinstance(data, dict) and data.get("code") == "guild_not_found"):
+        return jsonify(success=False, error="Server not found"), 404
+    if status in (401, 502, 503, 504):
+        return jsonify(success=False, error="Service not ready"), 503
+    return jsonify(success=False, error=(data.get("code") if isinstance(data, dict) else "get_failed")), 500
+
+
+@api_bp.route("/tempvoice/<int:guild_id>", methods=["POST"]) 
+@require_service_auth
+def post_tempvoice_config(guild_id: int):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+    _, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+    payload = request.get_json(silent=True) or {}
+    try:
+        visibility = (payload.get("visibility") or "").strip().lower()
+        role_id = payload.get("role_id")
+        role_id = int(role_id) if role_id is not None else None
+    except Exception:
+        return jsonify(success=False, error="Invalid payload"), 400
+    if visibility not in {"jeder", "rolle", "privat"}:
+        return jsonify(success=False, error="Invalid visibility"), 400
+    if visibility == "rolle" and role_id is None:
+        return jsonify(success=False, error="role_id required for visibility=rolle"), 400
+    try:
+        status, data = _ipc_request("/ipc/tempvoice/set", {"guild_id": guild_id, "visibility": visibility, "role_id": role_id}, timeout=12.0)
+    except Exception:
+        logger.exception("IPC tempvoice set failed for guild %s", guild_id)
+        return jsonify(success=False, error="IPC unavailable"), 503
+    if status == 200 and isinstance(data, dict):
+        return jsonify(data), 200
+    if status == 404 or (isinstance(data, dict) and data.get("code") in {"guild_not_found", "channel_not_found"}):
+        return jsonify(success=False, error="Server or channel not found"), 404
+    if status == 400:
+        return jsonify(success=False, error=(data.get("code") if isinstance(data, dict) else "invalid_payload")), 400
+    if status in (401, 502, 503, 504):
+        return jsonify(success=False, error="Service not ready"), 503
+    return jsonify(success=False, error=(data.get("code") if isinstance(data, dict) else "set_failed")), 500
+
+
+@api_bp.route("/tempvoice/<int:guild_id>", methods=["DELETE"]) 
+@require_service_auth
+def delete_tempvoice_config(guild_id: int):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+    _, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+    try:
+        status, data = _ipc_request("/ipc/tempvoice/disable", {"guild_id": guild_id}, timeout=12.0)
+    except Exception:
+        logger.exception("IPC tempvoice disable failed for guild %s", guild_id)
+        return jsonify(success=False, error="IPC unavailable"), 503
+    if status == 200 and isinstance(data, dict):
+        return jsonify(data), 200
+    if status == 404 or (isinstance(data, dict) and data.get("code") == "guild_not_found"):
+        return jsonify(success=False, error="Server not found"), 404
+    if status in (401, 502, 503, 504):
+        return jsonify(success=False, error="Service not ready"), 503
+    return jsonify(success=False, error=(data.get("code") if isinstance(data, dict) else "disable_failed")), 500
+
+
+# =============================
+#           AutoReact
+# =============================
+
+
+@api_bp.route("/autoreact/<int:guild_id>", methods=["GET"]) 
+@require_service_auth
+def get_autoreact_rules(guild_id: int):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+    _, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+    try:
+        status, data = _ipc_request("/ipc/autoreact/list", {"guild_id": guild_id})
+    except Exception:
+        logger.exception("IPC autoreact list failed for guild %s", guild_id)
+        return jsonify(success=False, error="IPC unavailable"), 503
+    if status == 200 and isinstance(data, dict):
+        return jsonify(data), 200
+    if status == 404 or (isinstance(data, dict) and data.get("code") == "guild_not_found"):
+        return jsonify(success=False, error="Server not found"), 404
+    if status in (401, 502, 503, 504):
+        return jsonify(success=False, error="Service not ready"), 503
+    return jsonify(success=False, error=(data.get("code") if isinstance(data, dict) else "list_failed")), 500
+
+
+@api_bp.route("/autoreact/<int:guild_id>", methods=["POST"]) 
+@require_service_auth
+def post_autoreact_rule(guild_id: int):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+    _, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+    payload = request.get_json(silent=True) or {}
+    try:
+        channel_id = int(payload.get("channel_id"))
+        emoji = (payload.get("emoji") or "").strip()
+    except Exception:
+        return jsonify(success=False, error="Invalid payload"), 400
+    if not emoji:
+        return jsonify(success=False, error="emoji required"), 400
+    try:
+        status, data = _ipc_request("/ipc/autoreact/set", {"guild_id": guild_id, "channel_id": channel_id, "emoji": emoji})
+    except Exception:
+        logger.exception("IPC autoreact set failed for guild %s", guild_id)
+        return jsonify(success=False, error="IPC unavailable"), 503
+    if status == 200 and isinstance(data, dict) and data.get("success"):
+        return jsonify(data), 200
+    if status == 404 or (isinstance(data, dict) and data.get("code") in {"guild_not_found", "channel_not_found"}):
+        return jsonify(success=False, error="Server or channel not found"), 404
+    if status == 400:
+        return jsonify(success=False, error=(data.get("code") if isinstance(data, dict) else "invalid_payload")), 400
+    if status in (401, 502, 503, 504):
+        return jsonify(success=False, error="Service not ready"), 503
+    return jsonify(success=False, error=(data.get("code") if isinstance(data, dict) else "set_failed")), 500
+
+
+@api_bp.route("/autoreact/<int:guild_id>", methods=["DELETE"]) 
+@require_service_auth
+def delete_autoreact_rule(guild_id: int):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+    _, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+    payload = request.get_json(silent=True) or {}
+    try:
+        channel_id = int(payload.get("channel_id"))
+    except Exception:
+        return jsonify(success=False, error="Invalid payload"), 400
+    try:
+        status, data = _ipc_request("/ipc/autoreact/delete", {"guild_id": guild_id, "channel_id": channel_id})
+    except Exception:
+        logger.exception("IPC autoreact delete failed for guild %s", guild_id)
+        return jsonify(success=False, error="IPC unavailable"), 503
+    if status == 200 and isinstance(data, dict):
+        return jsonify(data), 200
+    if status == 404 or (isinstance(data, dict) and data.get("code") == "guild_not_found"):
+        return jsonify(success=False, error="Server not found"), 404
+    if status in (401, 502, 503, 504):
+        return jsonify(success=False, error="Service not ready"), 503
+    return jsonify(success=False, error=(data.get("code") if isinstance(data, dict) else "delete_failed")), 500
+
+
+# =============================
+#       Community Goals
+# =============================
+
+
+@api_bp.route("/goals/<int:guild_id>", methods=["GET"]) 
+@require_service_auth
+def list_goals(guild_id: int):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+    _, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+    include_finished = request.args.get("include_finished", "true").lower() in {"1", "true", "yes", "on"}
+    try:
+        status, data = _ipc_request("/ipc/goals/list", {"guild_id": guild_id, "include_finished": include_finished})
+    except Exception:
+        logger.exception("IPC goals list failed for guild %s", guild_id)
+        return jsonify(success=False, error="IPC unavailable"), 503
+    if status == 200 and isinstance(data, dict):
+        return jsonify(data), 200
+    if status == 404 or (isinstance(data, dict) and data.get("code") == "guild_not_found"):
+        return jsonify(success=False, error="Server not found"), 404
+    if status in (401, 502, 503, 504):
+        return jsonify(success=False, error="Service not ready"), 503
+    return jsonify(success=False, error=(data.get("code") if isinstance(data, dict) else "list_failed")), 500
+
+
+@api_bp.route("/goals/<int:guild_id>/status", methods=["GET"]) 
+@require_service_auth
+def get_goals_status(guild_id: int):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+    _, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+    try:
+        status, data = _ipc_request("/ipc/goals/status", {"guild_id": guild_id})
+    except Exception:
+        logger.exception("IPC goals status failed for guild %s", guild_id)
+        return jsonify(success=False, error="IPC unavailable"), 503
+    if status == 200 and isinstance(data, dict):
+        return jsonify(data), 200
+    if status == 404 or (isinstance(data, dict) and data.get("code") == "guild_not_found"):
+        return jsonify(success=False, error="Server not found"), 404
+    if status in (401, 502, 503, 504):
+        return jsonify(success=False, error="Service not ready"), 503
+    return jsonify(success=False, error=(data.get("code") if isinstance(data, dict) else "status_failed")), 500
+
+
+@api_bp.route("/goals/<int:guild_id>", methods=["POST"]) 
+@require_service_auth
+def create_goal(guild_id: int):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+    _, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+    payload = request.get_json(silent=True) or {}
+    try:
+        channel_id = int(payload.get("channel_id"))
+        ends_at = int(payload.get("ends_at"))
+        reward_role_id = payload.get("reward_role_id")
+        reward_role_id = int(reward_role_id) if reward_role_id is not None else None
+        reward_text = (payload.get("reward_text") or None)
+        conditions = payload.get("conditions") or []
+        if not isinstance(conditions, list):
+            raise ValueError()
+    except Exception:
+        return jsonify(success=False, error="Invalid payload"), 400
+    if not ends_at or not channel_id or not conditions:
+        return jsonify(success=False, error="channel_id, ends_at and conditions required"), 400
+    try:
+        status, data = _ipc_request(
+            "/ipc/goals/create",
+            {
+                "guild_id": guild_id,
+                "channel_id": channel_id,
+                "ends_at": ends_at,
+                "reward_role_id": reward_role_id,
+                "reward_text": reward_text,
+                "conditions": conditions,
+            },
+            timeout=15.0,
+        )
+    except Exception:
+        logger.exception("IPC goals create failed for guild %s", guild_id)
+        return jsonify(success=False, error="IPC unavailable"), 503
+    if status == 200 and isinstance(data, dict):
+        return jsonify(data), 200
+    if status in (400, 404):
+        return jsonify(success=False, error=(data.get("code") if isinstance(data, dict) else "bad_request")), status
+    if status in (401, 502, 503, 504):
+        return jsonify(success=False, error="Service not ready"), 503
+    return jsonify(success=False, error=(data.get("code") if isinstance(data, dict) else "create_failed")), 500
+
+
+@api_bp.route("/goals/<int:guild_id>/<int:goal_id>", methods=["DELETE"]) 
+@require_service_auth
+def delete_goal(guild_id: int, goal_id: int):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+    _, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+    try:
+        status, data = _ipc_request("/ipc/goals/delete", {"guild_id": guild_id, "goal_id": goal_id}, timeout=10.0)
+    except Exception:
+        logger.exception("IPC goals delete failed for guild %s", guild_id)
+        return jsonify(success=False, error="IPC unavailable"), 503
+    if status == 200 and isinstance(data, dict):
+        return jsonify(data), 200
+    if status == 404:
+        return jsonify(success=False, error="Not found"), 404
+    if status in (401, 502, 503, 504):
+        return jsonify(success=False, error="Service not ready"), 503
+    return jsonify(success=False, error=(data.get("code") if isinstance(data, dict) else "delete_failed")), 500
+
+
+@api_bp.route("/goals/<int:guild_id>/<int:goal_id>/active", methods=["POST"]) 
+@require_service_auth
+def post_goal_active(guild_id: int, goal_id: int):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+    _, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+    payload = request.get_json(silent=True) or {}
+    active = bool(payload.get("active", True))
+    try:
+        status, data = _ipc_request("/ipc/goals/activate", {"guild_id": guild_id, "goal_id": goal_id, "active": active})
+    except Exception:
+        logger.exception("IPC goals activate failed for guild %s", guild_id)
+        return jsonify(success=False, error="IPC unavailable"), 503
+    if status == 200 and isinstance(data, dict):
+        return jsonify(data), 200
+    if status == 404:
+        return jsonify(success=False, error="Not found"), 404
+    if status in (401, 502, 503, 504):
+        return jsonify(success=False, error="Service not ready"), 503
+    return jsonify(success=False, error=(data.get("code") if isinstance(data, dict) else "activate_failed")), 500
+
+
+# =============================
+#            Counting
+# =============================
+
+
+@api_bp.route("/counting/<int:guild_id>", methods=["GET"]) 
+@require_service_auth
+def get_counting(guild_id: int):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+    _, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+    try:
+        status, data = _ipc_request("/ipc/counting/get", {"guild_id": guild_id})
+    except Exception:
+        logger.exception("IPC counting get failed for guild %s", guild_id)
+        return jsonify(success=False, error="IPC unavailable"), 503
+    if status == 200 and isinstance(data, dict):
+        return jsonify(data), 200
+    if status == 404 or (isinstance(data, dict) and data.get("code") == "guild_not_found"):
+        return jsonify(success=False, error="Server not found"), 404
+    if status in (401, 502, 503, 504):
+        return jsonify(success=False, error="Service not ready"), 503
+    return jsonify(success=False, error=(data.get("code") if isinstance(data, dict) else "get_failed")), 500
+
+
+@api_bp.route("/counting/<int:guild_id>", methods=["POST"]) 
+@require_service_auth
+def post_counting(guild_id: int):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+    _, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+    payload = request.get_json(silent=True) or {}
+    try:
+        channel_id = int(payload.get("channel_id"))
+    except Exception:
+        return jsonify(success=False, error="Invalid payload"), 400
+    try:
+        status, data = _ipc_request("/ipc/counting/set", {"guild_id": guild_id, "channel_id": channel_id})
+    except Exception:
+        logger.exception("IPC counting set failed for guild %s", guild_id)
+        return jsonify(success=False, error="IPC unavailable"), 503
+    if status == 200 and isinstance(data, dict):
+        return jsonify(data), 200
+    if status == 404 or (isinstance(data, dict) and data.get("code") in {"guild_not_found", "channel_not_found"}):
+        return jsonify(success=False, error="Server or channel not found"), 404
+    if status in (401, 502, 503, 504):
+        return jsonify(success=False, error="Service not ready"), 503
+    return jsonify(success=False, error=(data.get("code") if isinstance(data, dict) else "set_failed")), 500
+
+
+@api_bp.route("/counting/<int:guild_id>", methods=["DELETE"]) 
+@require_service_auth
+def delete_counting(guild_id: int):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+    _, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+    try:
+        status, data = _ipc_request("/ipc/counting/disable", {"guild_id": guild_id})
+    except Exception:
+        logger.exception("IPC counting disable failed for guild %s", guild_id)
+        return jsonify(success=False, error="IPC unavailable"), 503
+    if status == 200 and isinstance(data, dict):
+        return jsonify(data), 200
+    if status == 404 or (isinstance(data, dict) and data.get("code") == "guild_not_found"):
+        return jsonify(success=False, error="Server not found"), 404
+    if status in (401, 502, 503, 504):
+        return jsonify(success=False, error="Service not ready"), 503
+    return jsonify(success=False, error=(data.get("code") if isinstance(data, dict) else "disable_failed")), 500
+
+
+# =============================
+#              Tags
+# =============================
+
+
+@api_bp.route("/tags/<int:guild_id>", methods=["GET"]) 
+@require_service_auth
+def list_tags(guild_id: int):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+    _, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+    try:
+        status, data = _ipc_request("/ipc/tags/list", {"guild_id": guild_id})
+    except Exception:
+        logger.exception("IPC tags list failed for guild %s", guild_id)
+        return jsonify(success=False, error="IPC unavailable"), 503
+    if status == 200 and isinstance(data, dict):
+        return jsonify(data), 200
+    if status == 404 or (isinstance(data, dict) and data.get("code") == "guild_not_found"):
+        return jsonify(success=False, error="Server not found"), 404
+    if status in (401, 502, 503, 504):
+        return jsonify(success=False, error="Service not ready"), 503
+    return jsonify(success=False, error=(data.get("code") if isinstance(data, dict) else "list_failed")), 500
+
+
+@api_bp.route("/tags/<int:guild_id>/<string:name>", methods=["GET"]) 
+@require_service_auth
+def get_tag(guild_id: int, name: str):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+    _, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+    try:
+        status, data = _ipc_request("/ipc/tags/get", {"guild_id": guild_id, "name": name})
+    except Exception:
+        logger.exception("IPC tags get failed for guild %s", guild_id)
+        return jsonify(success=False, error="IPC unavailable"), 503
+    if status == 200 and isinstance(data, dict):
+        return jsonify(data), 200
+    if status == 404:
+        return jsonify(success=False, error="Not found"), 404
+    if status in (401, 502, 503, 504):
+        return jsonify(success=False, error="Service not ready"), 503
+    return jsonify(success=False, error=(data.get("code") if isinstance(data, dict) else "get_failed")), 500
+
+
+@api_bp.route("/tags/<int:guild_id>", methods=["POST"]) 
+@require_service_auth
+def post_tag(guild_id: int):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+    _, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+    payload = request.get_json(silent=True) or {}
+    try:
+        name = (payload.get("name") or "").strip()
+        content = (payload.get("content") or "").strip()
+    except Exception:
+        return jsonify(success=False, error="Invalid payload"), 400
+    if not name or not content:
+        return jsonify(success=False, error="name and content required"), 400
+    try:
+        status, data = _ipc_request("/ipc/tags/set", {"guild_id": guild_id, "name": name, "content": content})
+    except Exception:
+        logger.exception("IPC tags set failed for guild %s", guild_id)
+        return jsonify(success=False, error="IPC unavailable"), 503
+    if status == 200 and isinstance(data, dict):
+        return jsonify(data), 200
+    if status in (401, 502, 503, 504):
+        return jsonify(success=False, error="Service not ready"), 503
+    return jsonify(success=False, error=(data.get("code") if isinstance(data, dict) else "set_failed")), 500
+
+
+@api_bp.route("/tags/<int:guild_id>", methods=["DELETE"]) 
+@require_service_auth
+def delete_tag(guild_id: int):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+    _, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+    payload = request.get_json(silent=True) or {}
+    name = (payload.get("name") or "").strip()
+    if not name:
+        return jsonify(success=False, error="name required"), 400
+    try:
+        status, data = _ipc_request("/ipc/tags/delete", {"guild_id": guild_id, "name": name})
+    except Exception:
+        logger.exception("IPC tags delete failed for guild %s", guild_id)
+        return jsonify(success=False, error="IPC unavailable"), 503
+    if status == 200 and isinstance(data, dict):
+        return jsonify(data), 200
+    if status == 404:
+        return jsonify(success=False, error="Not found"), 404
+    if status in (401, 502, 503, 504):
+        return jsonify(success=False, error="Service not ready"), 503
+    return jsonify(success=False, error=(data.get("code") if isinstance(data, dict) else "delete_failed")), 500
+
+
+# =============================
+#            Birthday
+# =============================
+
+
+@api_bp.route("/birthday/<int:guild_id>", methods=["GET"]) 
+@require_service_auth
+def get_birthday(guild_id: int):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+    _, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+    try:
+        status, data = _ipc_request("/ipc/birthday/get", {"guild_id": guild_id})
+    except Exception:
+        logger.exception("IPC birthday get failed for guild %s", guild_id)
+        return jsonify(success=False, error="IPC unavailable"), 503
+    if status == 200 and isinstance(data, dict):
+        return jsonify(data), 200
+    if status in (401, 502, 503, 504):
+        return jsonify(success=False, error="Service not ready"), 503
+    return jsonify(success=False, error=(data.get("code") if isinstance(data, dict) else "get_failed")), 500
+
+
+@api_bp.route("/birthday/<int:guild_id>", methods=["PUT"]) 
+@require_service_auth
+def put_birthday(guild_id: int):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+    _, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+    payload = request.get_json(silent=True) or {}
+    # Alle Felder optional: channel_id, message_template, send_hour, send_minute, tz_name, use_embed
+    try:
+        req = {"guild_id": guild_id}
+        if payload.get("channel_id") is not None:
+            req["channel_id"] = int(payload.get("channel_id"))
+        if payload.get("message_template") is not None:
+            req["message_template"] = str(payload.get("message_template"))
+        if payload.get("send_hour") is not None:
+            req["send_hour"] = int(payload.get("send_hour"))
+        if payload.get("send_minute") is not None:
+            req["send_minute"] = int(payload.get("send_minute"))
+        if payload.get("tz_name") is not None:
+            req["tz_name"] = str(payload.get("tz_name"))
+        if payload.get("use_embed") is not None:
+            req["use_embed"] = bool(payload.get("use_embed"))
+    except Exception:
+        return jsonify(success=False, error="Invalid payload"), 400
+    try:
+        status, data = _ipc_request("/ipc/birthday/set", req)
+    except Exception:
+        logger.exception("IPC birthday set failed for guild %s", guild_id)
+        return jsonify(success=False, error="IPC unavailable"), 503
+    if status == 200 and isinstance(data, dict):
+        return jsonify(data), 200
+    if status in (401, 502, 503, 504):
+        return jsonify(success=False, error="Service not ready"), 503
+    return jsonify(success=False, error=(data.get("code") if isinstance(data, dict) else "set_failed")), 500
+
+
+@api_bp.route("/birthday/<int:guild_id>/enabled", methods=["POST"]) 
+@require_service_auth
+def post_birthday_enabled(guild_id: int):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+    _, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+    payload = request.get_json(silent=True) or {}
+    enabled = bool(payload.get("enabled", True))
+    try:
+        status, data = _ipc_request("/ipc/birthday/enabled", {"guild_id": guild_id, "enabled": enabled})
+    except Exception:
+        logger.exception("IPC birthday enabled failed for guild %s", guild_id)
+        return jsonify(success=False, error="IPC unavailable"), 503
+    if status == 200 and isinstance(data, dict):
+        return jsonify(data), 200
+    if status in (401, 502, 503, 504):
+        return jsonify(success=False, error="Service not ready"), 503
+    return jsonify(success=False, error=(data.get("code") if isinstance(data, dict) else "enable_failed")), 500

@@ -469,6 +469,51 @@ class BotIPC:
             web.post("/ipc/profile/nickname", self._handle_profile_nickname),
             web.post("/ipc/profile/avatar", self._handle_profile_avatar),
             web.post("/ipc/profile/banner", self._handle_profile_banner),
+            # Giveaways (IPC)
+            web.post("/ipc/giveaways/create", self._handle_gw_create),
+            web.post("/ipc/giveaways/end", self._handle_gw_end),
+            web.post("/ipc/giveaways/cancel", self._handle_gw_cancel),
+            web.post("/ipc/giveaways/reroll", self._handle_gw_reroll),
+            web.post("/ipc/giveaways/list", self._handle_gw_list),
+            # Backups (IPC)
+            web.post("/ipc/backups/create", self._handle_backup_create),
+            web.post("/ipc/backups/list", self._handle_backup_list),
+            web.post("/ipc/backups/detail", self._handle_backup_detail),
+            web.post("/ipc/backups/delete", self._handle_backup_delete),
+            web.post("/ipc/backups/restore", self._handle_backup_restore),
+            web.post("/ipc/backups/status", self._handle_backup_status),
+            # Notifier (YouTube/Twitch)
+            web.post("/ipc/notifier/subscribe", self._handle_notifier_subscribe),
+            web.post("/ipc/notifier/unsubscribe", self._handle_notifier_unsubscribe),
+            web.post("/ipc/notifier/list", self._handle_notifier_list),
+            web.post("/ipc/notifier/enable", self._handle_notifier_enable),
+            # Temporary Voice (JoinHub / Tempchannels)
+            web.post("/ipc/tempvoice/get", self._handle_tempvoice_get),
+            web.post("/ipc/tempvoice/set", self._handle_tempvoice_set),
+            web.post("/ipc/tempvoice/disable", self._handle_tempvoice_disable),
+            # AutoReact
+            web.post("/ipc/autoreact/list", self._handle_autoreact_list),
+            web.post("/ipc/autoreact/set", self._handle_autoreact_set),
+            web.post("/ipc/autoreact/delete", self._handle_autoreact_delete),
+            # Community Goals
+            web.post("/ipc/goals/list", self._handle_goals_list),
+            web.post("/ipc/goals/status", self._handle_goals_status),
+            web.post("/ipc/goals/create", self._handle_goals_create),
+            web.post("/ipc/goals/delete", self._handle_goals_delete),
+            web.post("/ipc/goals/activate", self._handle_goals_activate),
+            # Counting
+            web.post("/ipc/counting/get", self._handle_counting_get),
+            web.post("/ipc/counting/set", self._handle_counting_set),
+            web.post("/ipc/counting/disable", self._handle_counting_disable),
+            # Tags / Custom Commands
+            web.post("/ipc/tags/list", self._handle_tags_list),
+            web.post("/ipc/tags/get", self._handle_tags_get),
+            web.post("/ipc/tags/set", self._handle_tags_set),
+            web.post("/ipc/tags/delete", self._handle_tags_delete),
+            # Birthday (server settings)
+            web.post("/ipc/birthday/get", self._handle_birthday_get),
+            web.post("/ipc/birthday/set", self._handle_birthday_set),
+            web.post("/ipc/birthday/enabled", self._handle_birthday_enabled),
         ])
         self._runner = web.AppRunner(app)
         await self._runner.setup()
@@ -564,6 +609,1209 @@ class BotIPC:
         except Exception:
             logger.exception("IPC channels handler error")
             return web.json_response({"success": False, "code": "channels_failed"}, status=500)
+
+        # =============================
+        #          Giveaways
+        # =============================
+
+        async def _handle_gw_create(self, request: web.Request) -> web.Response:
+            if not self._auth(request):
+                return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+            data = await self._json(request)
+            try:
+                guild_id = int(data.get("guild_id"))
+                channel_id = int(data.get("channel_id"))
+                prize = (data.get("prize") or "").strip()
+                winners = int(data.get("winners") or 1)
+                duration_seconds = int(data.get("duration_seconds") or 0)
+                ends_at_ts = int(data.get("ends_at") or 0)
+                role_name = (data.get("role_name") or None)
+                level_req = data.get("level")
+                level_req = int(level_req) if level_req is not None else None
+                messages_required = data.get("messages_required")
+                messages_required = int(messages_required) if messages_required is not None else None
+
+                if not guild_id or not channel_id or not prize:
+                    return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+
+                from cogs.giveaway import GiveawayButton, gwtimes  # lokal importieren
+
+                g = self.bot.get_guild(guild_id)
+                if g is None:
+                    return web.json_response({"success": False, "code": "guild_not_found"}, status=404)
+                ch = g.get_channel(channel_id)
+                if ch is None:
+                    return web.json_response({"success": False, "code": "channel_not_found"}, status=404)
+
+                # Endzeit bestimmen
+                from datetime import datetime, timedelta, timezone
+                now = datetime.now(timezone.utc)
+                if ends_at_ts > 0:
+                    end_dt = datetime.fromtimestamp(ends_at_ts, tz=timezone.utc)
+                elif duration_seconds > 0:
+                    end_dt = now + timedelta(seconds=duration_seconds)
+                else:
+                    return web.json_response({"success": False, "code": "invalid_time"}, status=400)
+
+                # Embed ähnlich zum Cog
+                embed = discord.Embed(title="🎉 Gewinnspiel", description=f"Preis: **{prize}**")
+                embed.add_field(name="Gewinner", value=str(winners))
+                embed.add_field(name="Endet", value=discord.utils.format_dt(end_dt, style='R'))
+                view = GiveawayButton(self.bot)
+                msg = await ch.send("🎉 **Neues Gewinnspiel** 🎉", embed=embed, view=view)
+
+                # DB eintragen
+                async with self.bot.pool.acquire() as conn:
+                    async with conn.cursor() as cur:
+                        await cur.execute(
+                            "INSERT INTO giveaway_active (guildID, creatorID, channelID, entrys, messageID, prize, winners, time, role, level, messages_required, ended, role_name) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,0,%s)",
+                            (
+                                g.id,
+                                getattr(self.bot.user, "id", 0),
+                                ch.id,
+                                0,
+                                msg.id,
+                                prize,
+                                winners,
+                                int(end_dt.timestamp()),
+                                None,
+                                level_req,
+                                messages_required,
+                                role_name,
+                            ),
+                        )
+
+                # End‑Timer planen
+                self.bot.loop.create_task(gwtimes(self.bot, end_dt, msg.id))
+
+                return web.json_response({"success": True, "message_id": str(msg.id), "channel_id": str(ch.id), "ends_at": int(end_dt.timestamp())}, status=200)
+            except Exception:
+                logger.exception("IPC giveaway create failed")
+                return web.json_response({"success": False, "code": "create_failed"}, status=500)
+
+        async def _handle_gw_end(self, request: web.Request) -> web.Response:
+            if not self._auth(request):
+                return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+            data = await self._json(request)
+            try:
+                guild_id = int(data.get("guild_id"))
+                message_id = int(data.get("message_id"))
+                g = self.bot.get_guild(guild_id)
+                if g is None:
+                    return web.json_response({"success": False, "code": "guild_not_found"}, status=404)
+                # Markiere in DB und versuche Nachricht zu editieren
+                async with self.bot.pool.acquire() as conn:
+                    async with conn.cursor() as cur:
+                        await cur.execute("UPDATE giveaway_active SET ended=1 WHERE messageID=%s AND guildID=%s", (message_id, guild_id))
+                # Nachricht updaten (best‑effort)
+                for ch in g.text_channels:
+                    try:
+                        msg = await ch.fetch_message(message_id)
+                        if msg:
+                            try:
+                                await msg.edit(content="`❌` Giveaway Ended `❌`", view=None)
+                            except Exception:
+                                pass
+                            break
+                    except Exception:
+                        continue
+                return web.json_response({"success": True}, status=200)
+            except Exception:
+                logger.exception("IPC giveaway end failed")
+                return web.json_response({"success": False, "code": "end_failed"}, status=500)
+
+        async def _handle_gw_cancel(self, request: web.Request) -> web.Response:
+            if not self._auth(request):
+                return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+            data = await self._json(request)
+            try:
+                guild_id = int(data.get("guild_id"))
+                message_id = int(data.get("message_id"))
+                # DB: als beendet markieren und Einträge löschen
+                async with self.bot.pool.acquire() as conn:
+                    async with conn.cursor() as cur:
+                        await cur.execute("UPDATE giveaway_active SET ended=1 WHERE messageID=%s AND guildID=%s", (message_id, guild_id))
+                        await cur.execute("DELETE FROM giveaway_entrys WHERE messageID=%s", (message_id,))
+                return web.json_response({"success": True}, status=200)
+            except Exception:
+                logger.exception("IPC giveaway cancel failed")
+                return web.json_response({"success": False, "code": "cancel_failed"}, status=500)
+
+        async def _handle_gw_reroll(self, request: web.Request) -> web.Response:
+            if not self._auth(request):
+                return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+            data = await self._json(request)
+            try:
+                guild_id = int(data.get("guild_id"))
+                message_id = int(data.get("message_id"))
+                # Gewinner neu ziehen: hole Anzahl Gewinner und Teilnehmer
+                async with self.bot.pool.acquire() as conn:
+                    async with conn.cursor() as cur:
+                        await cur.execute("SELECT winners, channelID FROM giveaway_active WHERE messageID=%s AND guildID=%s", (message_id, guild_id))
+                        row = await cur.fetchone()
+                        if not row:
+                            return web.json_response({"success": False, "code": "not_found"}, status=404)
+                        winners, channel_id = int(row[0]), int(row[1])
+                        await cur.execute("SELECT userID FROM giveaway_entrys WHERE messageID=%s", (message_id,))
+                        users = [int(r[0]) for r in await cur.fetchall()]
+                import random
+                if not users:
+                    return web.json_response({"success": False, "code": "no_entries"}, status=400)
+                chosen = random.sample(users, k=min(winners, len(users)))
+                # Best‑effort Ankündigung im Kanal
+                g = self.bot.get_guild(guild_id)
+                ch = g.get_channel(channel_id) if g else None
+                try:
+                    if ch:
+                        mentions = " ".join(f"<@{uid}>" for uid in chosen)
+                        await ch.send(f"🎉 Neue Gewinner (Reroll): {mentions}")
+                except Exception:
+                    pass
+                return web.json_response({"success": True, "winners": [str(u) for u in chosen]}, status=200)
+            except Exception:
+                logger.exception("IPC giveaway reroll failed")
+                return web.json_response({"success": False, "code": "reroll_failed"}, status=500)
+
+        async def _handle_gw_list(self, request: web.Request) -> web.Response:
+            if not self._auth(request):
+                return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+            data = await self._json(request)
+            try:
+                guild_id = int(data.get("guild_id"))
+                include_ended = bool(data.get("include_ended", False))
+                async with self.bot.pool.acquire() as conn:
+                    async with conn.cursor() as cur:
+                        if include_ended:
+                            await cur.execute("SELECT guildID, channelID, messageID, prize, winners, time, ended FROM giveaway_active WHERE guildID=%s ORDER BY time DESC", (guild_id,))
+                        else:
+                            await cur.execute("SELECT guildID, channelID, messageID, prize, winners, time, ended FROM giveaway_active WHERE guildID=%s AND ended=0 ORDER BY time ASC", (guild_id,))
+                        rows = await cur.fetchall()
+                data_out = [
+                    {
+                        "guild_id": str(r[0]),
+                        "channel_id": str(r[1]),
+                        "message_id": str(r[2]),
+                        "prize": r[3],
+                        "winners": int(r[4]),
+                        "ends_at": int(r[5]),
+                        "ended": bool(int(r[6])),
+                    } for r in rows
+                ]
+                return web.json_response({"success": True, "giveaways": data_out}, status=200)
+            except Exception:
+                logger.exception("IPC giveaway list failed")
+                return web.json_response({"success": False, "code": "list_failed"}, status=500)
+
+        # =============================
+        #            Backups
+        # =============================
+
+        async def _handle_backup_create(self, request: web.Request) -> web.Response:
+            if not self._auth(request):
+                return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+            data = await self._json(request)
+            try:
+                guild_id = int(data.get("guild_id"))
+                g = self.bot.get_guild(guild_id)
+                if g is None:
+                    return web.json_response({"success": False, "code": "guild_not_found"}, status=404)
+                cog = self.bot.get_cog("BackupCog")
+                if cog is None:
+                    return web.json_response({"success": False, "code": "cog_unavailable"}, status=503)
+                payload = await cog._snapshot_guild(g)
+                code = await cog._store_backup(guild_id, payload)
+                return web.json_response({"success": True, "code": code}, status=200)
+            except Exception:
+                logger.exception("IPC backup create failed")
+                return web.json_response({"success": False, "code": "create_failed"}, status=500)
+
+        async def _handle_backup_list(self, request: web.Request) -> web.Response:
+            if not self._auth(request):
+                return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+            data = await self._json(request)
+            try:
+                guild_id = int(data.get("guild_id"))
+                async with self.bot.pool.acquire() as conn, conn.cursor() as cur:
+                    await cur.execute(
+                        "SELECT code, created_at, includes, version, size_bytes FROM backups WHERE guild_id=%s ORDER BY created_at DESC",
+                        (guild_id,),
+                    )
+                    rows = await cur.fetchall()
+                out = [
+                    {
+                        "code": r[0],
+                        "created_at": int(getattr(r[1], "timestamp", lambda: 0)()),
+                        "includes": r[2],
+                        "version": int(r[3]),
+                        "size_bytes": int(r[4]),
+                    }
+                    for r in rows
+                ]
+                return web.json_response({"success": True, "backups": out}, status=200)
+            except Exception:
+                logger.exception("IPC backup list failed")
+                return web.json_response({"success": False, "code": "list_failed"}, status=500)
+
+        async def _handle_backup_detail(self, request: web.Request) -> web.Response:
+            if not self._auth(request):
+                return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+            data = await self._json(request)
+            try:
+                guild_id = int(data.get("guild_id"))
+                code = (data.get("code") or "").strip()
+                async with self.bot.pool.acquire() as conn, conn.cursor() as cur:
+                    await cur.execute(
+                        "SELECT code, guild_id, created_at, includes, version, size_bytes FROM backups WHERE code=%s",
+                        (code,),
+                    )
+                    row = await cur.fetchone()
+                if not row or int(row[1]) != guild_id:
+                    return web.json_response({"success": False, "code": "not_found"}, status=404)
+                return web.json_response({
+                    "success": True,
+                    "data": {
+                        "code": row[0],
+                        "guild_id": str(row[1]),
+                        "created_at": int(getattr(row[2], "timestamp", lambda: 0)()),
+                        "includes": row[3],
+                        "version": int(row[4]),
+                        "size_bytes": int(row[5]),
+                    }
+                }, status=200)
+            except Exception:
+                logger.exception("IPC backup detail failed")
+                return web.json_response({"success": False, "code": "detail_failed"}, status=500)
+
+        async def _handle_backup_delete(self, request: web.Request) -> web.Response:
+            if not self._auth(request):
+                return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+            data = await self._json(request)
+            try:
+                guild_id = int(data.get("guild_id"))
+                code = (data.get("code") or "").strip()
+                async with self.bot.pool.acquire() as conn, conn.cursor() as cur:
+                    await cur.execute("SELECT guild_id FROM backups WHERE code=%s", (code,))
+                    row = await cur.fetchone()
+                    if not row or int(row[0]) != guild_id:
+                        return web.json_response({"success": False, "code": "not_found"}, status=404)
+                    await cur.execute("DELETE FROM backups WHERE code=%s", (code,))
+                return web.json_response({"success": True}, status=200)
+            except Exception:
+                logger.exception("IPC backup delete failed")
+                return web.json_response({"success": False, "code": "delete_failed"}, status=500)
+
+        async def _handle_backup_restore(self, request: web.Request) -> web.Response:
+            if not self._auth(request):
+                return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+            data = await self._json(request)
+            try:
+                guild_id = int(data.get("guild_id"))
+                code = (data.get("code") or "").strip()
+                g = self.bot.get_guild(guild_id)
+                if g is None:
+                    return web.json_response({"success": False, "code": "guild_not_found"}, status=404)
+                cog = self.bot.get_cog("BackupCog")
+                if cog is None:
+                    return web.json_response({"success": False, "code": "cog_unavailable"}, status=503)
+                # Validieren, dass Code existiert
+                await cog._fetch_backup(code)
+                # Job anlegen (ohne Status‑Nachricht, da API‑seitig)
+                job_id = await cog._queue_job(guild_id, "restore", code)
+                # Worker verarbeitet pending jobs automatisch; sicherheitshalber kurz anstoßen
+                job_row = await cog._fetch_job(job_id)
+                asyncio.create_task(cog._run_job(job_row))
+                return web.json_response({"success": True, "job_id": int(job_id)}, status=200)
+            except Exception:
+                logger.exception("IPC backup restore failed")
+                return web.json_response({"success": False, "code": "restore_failed"}, status=500)
+
+        async def _handle_backup_status(self, request: web.Request) -> web.Response:
+            if not self._auth(request):
+                return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+            data = await self._json(request)
+            try:
+                guild_id = int(data.get("guild_id"))
+                cog = self.bot.get_cog("BackupCog")
+                if cog is None:
+                    return web.json_response({"success": False, "code": "cog_unavailable"}, status=503)
+                job = await cog._fetch_last_job_for_guild(guild_id)
+                if not job:
+                    return web.json_response({"success": True, "job": None}, status=200)
+                # serialize minimal job info
+                out = {
+                    "job_id": int(job.get("job_id")),
+                    "type": job.get("type"),
+                    "status": job.get("status"),
+                    "step": int(job.get("step") or 0),
+                    "total_steps": int(job.get("total_steps") or 0),
+                    "last_error": job.get("last_error"),
+                    "created_at": int(getattr(job.get("created_at"), "timestamp", lambda: 0)()),
+                }
+                return web.json_response({"success": True, "job": out}, status=200)
+            except Exception:
+                logger.exception("IPC backup status failed")
+                return web.json_response({"success": False, "code": "status_failed"}, status=500)
+
+        # =============================
+        #           Notifier
+        # =============================
+
+        async def _handle_notifier_subscribe(self, request: web.Request) -> web.Response:
+            if not self._auth(request):
+                return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+            data = await self._json(request)
+            try:
+                guild_id = int(data.get("guild_id"))
+                platform = str(data.get("platform") or "").lower()
+                channel_id = int(data.get("channel_id"))
+                content_id = (data.get("content_id") or "").strip()
+                ping_role_id = data.get("ping_role_id")
+                ping_role_id = int(ping_role_id) if ping_role_id is not None else None
+                if platform not in {"youtube", "twitch"} or not content_id:
+                    return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+                cog = self.bot.get_cog("Notifier")
+                if cog is None:
+                    return web.json_response({"success": False, "code": "cog_unavailable"}, status=503)
+                # YouTube: Kanal-ID ggf. auflösen
+                if platform == "youtube":
+                    try:
+                        yt_id = await cog._resolve_youtube_channel_id(content_id)
+                        content_id = yt_id or content_id
+                    except Exception:
+                        # Fallback: nutze Eingabe als content_id
+                        pass
+                await cog.subscribe(guild_id, platform, channel_id, content_id, ping_role_id)
+                await cog.set_enabled(guild_id, platform, True)
+                return web.json_response({"success": True}, status=200)
+            except Exception:
+                logger.exception("IPC notifier subscribe failed")
+                return web.json_response({"success": False, "code": "subscribe_failed"}, status=500)
+
+        async def _handle_notifier_unsubscribe(self, request: web.Request) -> web.Response:
+            if not self._auth(request):
+                return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+            data = await self._json(request)
+            try:
+                guild_id = int(data.get("guild_id"))
+                platform = str(data.get("platform") or "").lower()
+                channel_id = int(data.get("channel_id"))
+                content_id = (data.get("content_id") or "").strip()
+                if platform not in {"youtube", "twitch"} or not content_id:
+                    return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+                cog = self.bot.get_cog("Notifier")
+                if cog is None:
+                    return web.json_response({"success": False, "code": "cog_unavailable"}, status=503)
+                deleted = await cog.delete_subscription(guild_id, platform, channel_id, content_id)
+                return web.json_response({"success": True, "deleted": int(deleted)}, status=200)
+            except Exception:
+                logger.exception("IPC notifier unsubscribe failed")
+                return web.json_response({"success": False, "code": "unsubscribe_failed"}, status=500)
+
+        async def _handle_notifier_list(self, request: web.Request) -> web.Response:
+            if not self._auth(request):
+                return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+            data = await self._json(request)
+            try:
+                guild_id = int(data.get("guild_id"))
+                async with self.bot.pool.acquire() as conn, conn.cursor() as cur:
+                    await cur.execute(
+                        "SELECT discord_channel_id, platform, content_id, ping_role_id, last_item_id, last_sent_at FROM subscriptions WHERE guild_id=%s",
+                        (str(guild_id),),
+                    )
+                    rows = await cur.fetchall()
+                out = []
+                for row in rows:
+                    ch_id, platform, content_id, ping_role_id, last_item_id, last_sent_at = row
+                    out.append({
+                        "channel_id": str(ch_id),
+                        "platform": platform,
+                        "content_id": content_id,
+                        "ping_role_id": str(ping_role_id) if ping_role_id else None,
+                        "last_item_id": last_item_id,
+                        "last_sent_at": int(getattr(last_sent_at, "timestamp", lambda: 0)()) if last_sent_at else None,
+                    })
+                return web.json_response({"success": True, "subscriptions": out}, status=200)
+            except Exception:
+                logger.exception("IPC notifier list failed")
+                return web.json_response({"success": False, "code": "list_failed"}, status=500)
+
+        async def _handle_notifier_enable(self, request: web.Request) -> web.Response:
+            if not self._auth(request):
+                return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+            data = await self._json(request)
+            try:
+                guild_id = int(data.get("guild_id"))
+                platform = str(data.get("platform") or "").lower()
+                enabled = bool(data.get("enabled", True))
+                if platform not in {"youtube", "twitch"}:
+                    return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+                cog = self.bot.get_cog("Notifier")
+                if cog is None:
+                    return web.json_response({"success": False, "code": "cog_unavailable"}, status=503)
+                await cog.set_enabled(guild_id, platform, enabled)
+                return web.json_response({"success": True}, status=200)
+            except Exception:
+                logger.exception("IPC notifier enable failed")
+                return web.json_response({"success": False, "code": "enable_failed"}, status=500)
+
+        # =============================
+        #        Temporary Voice
+        # =============================
+
+        async def _tv_resolve_visibility(self, joinhub: discord.VoiceChannel | None) -> str | None:
+            if not joinhub:
+                return None
+            try:
+                ovw = joinhub.overwrites
+                everyone = joinhub.guild.default_role
+                o = ovw.get(everyone)
+                if o is None:
+                    return None
+                if bool(o.view_channel) and bool(o.connect):
+                    return "jeder"
+                if o.view_channel is False and o.connect is False:
+                    for role, rov in ovw.items():
+                        if isinstance(role, discord.Role) and role != everyone:
+                            if bool(rov.view_channel) and bool(rov.connect):
+                                return "rolle"
+                    return "privat"
+                return None
+            except Exception:
+                return None
+
+        async def _handle_tempvoice_get(self, request: web.Request) -> web.Response:
+            if not self._auth(request):
+                return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+            data = await self._json(request)
+            try:
+                guild_id = int(data.get("guild_id"))
+            except Exception:
+                return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+            try:
+                g = self.bot.get_guild(guild_id)
+                if g is None:
+                    return web.json_response({"success": False, "code": "guild_not_found"}, status=404)
+
+                joinhub_id = None
+                async with self.bot.pool.acquire() as conn:
+                    async with conn.cursor() as cur:
+                        await cur.execute("SELECT channel_id FROM tempchannels WHERE guild_id=%s", (guild_id,))
+                        row = await cur.fetchone()
+                        if row:
+                            joinhub_id = int(row[0])
+
+                joinhub = g.get_channel(joinhub_id) if joinhub_id else None
+                category_id = joinhub.category_id if isinstance(joinhub, discord.VoiceChannel) and joinhub.category_id else None
+                visibility = await self._tv_resolve_visibility(joinhub) if isinstance(joinhub, discord.VoiceChannel) else None
+
+                return web.json_response({
+                    "success": True,
+                    "data": {
+                        "enabled": bool(joinhub_id and joinhub),
+                        "hub_channel_id": str(joinhub.id) if isinstance(joinhub, discord.VoiceChannel) else None,
+                        "category_id": str(category_id) if category_id else None,
+                        "visibility": visibility,
+                    }
+                }, status=200)
+            except Exception:
+                logger.exception("IPC tempvoice get failed")
+                return web.json_response({"success": False, "code": "get_failed"}, status=500)
+
+        async def _handle_tempvoice_set(self, request: web.Request) -> web.Response:
+            if not self._auth(request):
+                return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+            data = await self._json(request)
+            try:
+                guild_id = int(data.get("guild_id"))
+                visibility = (data.get("visibility") or "").strip().lower()
+                role_id = data.get("role_id")
+                role_id = int(role_id) if role_id is not None else None
+            except Exception:
+                return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+
+            if visibility not in ("jeder", "rolle", "privat"):
+                return web.json_response({"success": False, "code": "invalid_visibility"}, status=400)
+
+            try:
+                g = self.bot.get_guild(guild_id)
+                if g is None:
+                    return web.json_response({"success": False, "code": "guild_not_found"}, status=404)
+
+                # Overwrites bestimmen (analog zum Cog)
+                ovw: dict[discord.abc.Snowflake, discord.PermissionOverwrite]
+                if visibility == "jeder":
+                    ovw = {
+                        g.default_role: discord.PermissionOverwrite(view_channel=True, connect=True, speak=True, use_voice_activation=True),
+                        g.me: discord.PermissionOverwrite(view_channel=True, connect=True, speak=True, use_voice_activation=True, manage_channels=True),
+                    }
+                elif visibility == "privat":
+                    ovw = {
+                        g.default_role: discord.PermissionOverwrite(view_channel=False, connect=False, use_voice_activation=True),
+                        g.me: discord.PermissionOverwrite(view_channel=True, connect=True, speak=True, use_voice_activation=True, manage_channels=True),
+                    }
+                else:  # rolle
+                    if role_id is None:
+                        return web.json_response({"success": False, "code": "role_required"}, status=400)
+                    base_role = g.get_role(role_id)
+                    if base_role is None:
+                        return web.json_response({"success": False, "code": "role_not_found"}, status=404)
+                    ovw = {
+                        g.default_role: discord.PermissionOverwrite(view_channel=False, connect=False),
+                        g.me: discord.PermissionOverwrite(view_channel=True, connect=True, manage_channels=True),
+                    }
+                    for r in g.roles:
+                        try:
+                            if r.position >= base_role.position:
+                                ovw[r] = discord.PermissionOverwrite(view_channel=True, connect=True, speak=True)
+                        except Exception:
+                            continue
+                    for key, current in list(ovw.items()):
+                        ovw[key] = discord.PermissionOverwrite(
+                            view_channel=current.view_channel,
+                            connect=current.connect,
+                            speak=current.speak,
+                            use_voice_activation=True
+                        )
+
+                async with self.bot.pool.acquire() as conn:
+                    async with conn.cursor() as cur:
+                        await cur.execute("SELECT channel_id FROM tempchannels WHERE guild_id=%s", (guild_id,))
+                        row = await cur.fetchone()
+
+                        async def create_setup():
+                            category = await g.create_category("Private Sprachkanäle", overwrites=ovw, reason="Voicesetup")
+                            joinhub = await g.create_voice_channel("Join to create", category=category, overwrites=ovw, reason="Voicesetup")
+                            interface = await g.create_text_channel("interface", category=category, overwrites=ovw, reason="Voicesetup")
+                            try:
+                                from cogs.tempchannel import TempChannelView
+                                embed = discord.Embed(title="Interface", description="> Stelle deinen Tempchannel mit den Buttons unten ein.", colour=discord.Colour.blue())
+                                if g.icon:
+                                    embed.set_footer(icon_url=g.icon.url, text="Du kannst deinen Tempchannel mit den Buttons einstellen.")
+                                await interface.send(embed=embed, view=TempChannelView())
+                            except Exception:
+                                pass
+                            return category, joinhub
+
+                        if row is None:
+                            category, joinhub = await create_setup()
+                            await cur.execute("INSERT INTO tempchannels (guild_id, channel_id) VALUES (%s,%s)", (guild_id, joinhub.id))
+                            await conn.commit()
+                            return web.json_response({"success": True, "created": True, "hub_channel_id": str(joinhub.id), "category_id": str(category.id)}, status=200)
+
+                        joinhub_id = int(row[0])
+                        joinhub = g.get_channel(joinhub_id)
+                        category = joinhub.category if isinstance(joinhub, discord.VoiceChannel) else None
+                        if not joinhub or not category:
+                            category, joinhub = await create_setup()
+                            await cur.execute("UPDATE tempchannels SET channel_id=%s WHERE guild_id=%s", (joinhub.id, guild_id))
+                            await conn.commit()
+                            return web.json_response({"success": True, "created": True, "hub_channel_id": str(joinhub.id), "category_id": str(category.id)}, status=200)
+
+                        try:
+                            await category.edit(overwrites=ovw, reason="Voicesetup Update")
+                        except Exception:
+                            pass
+                        try:
+                            await joinhub.edit(overwrites=ovw, reason="Voicesetup Update")
+                        except Exception:
+                            pass
+                        return web.json_response({"success": True, "created": False, "hub_channel_id": str(joinhub.id), "category_id": str(category.id)}, status=200)
+            except Exception:
+                logger.exception("IPC tempvoice set failed")
+                return web.json_response({"success": False, "code": "set_failed"}, status=500)
+
+        async def _handle_tempvoice_disable(self, request: web.Request) -> web.Response:
+            if not self._auth(request):
+                return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+            data = await self._json(request)
+            try:
+                guild_id = int(data.get("guild_id"))
+            except Exception:
+                return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+            try:
+                g = self.bot.get_guild(guild_id)
+                if g is None:
+                    return web.json_response({"success": False, "code": "guild_not_found"}, status=404)
+
+                async with self.bot.pool.acquire() as conn:
+                    async with conn.cursor() as cur:
+                        await cur.execute("SELECT channel_id FROM tempchannels WHERE guild_id=%s", (guild_id,))
+                        row = await cur.fetchone()
+                        if not row:
+                            return web.json_response({"success": True, "disabled": False}, status=200)
+                        joinhub_id = int(row[0])
+                        joinhub = g.get_channel(joinhub_id)
+                        category = joinhub.category if isinstance(joinhub, discord.VoiceChannel) else None
+
+                        try:
+                            if joinhub:
+                                await joinhub.delete(reason="Voicesetup entfernt")
+                        except Exception:
+                            pass
+                        try:
+                            if category:
+                                for ch in list(category.channels):
+                                    try:
+                                        await ch.delete(reason="Voicesetup entfernt")
+                                    except Exception:
+                                        pass
+                                await category.delete(reason="Voicesetup entfernt")
+                        except Exception:
+                            pass
+
+                        await cur.execute("DELETE FROM tempchannels WHERE guild_id=%s", (guild_id,))
+                        await cur.execute("DELETE FROM usertempchannels WHERE guildID=%s", (guild_id,))
+                        await conn.commit()
+
+                return web.json_response({"success": True, "disabled": True}, status=200)
+            except Exception:
+                logger.exception("IPC tempvoice disable failed")
+                return web.json_response({"success": False, "code": "disable_failed"}, status=500)
+
+        # =============================
+        #           AutoReact
+        # =============================
+
+        async def _handle_autoreact_list(self, request: web.Request) -> web.Response:
+            if not self._auth(request):
+                return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+            data = await self._json(request)
+            try:
+                guild_id = int(data.get("guild_id"))
+            except Exception:
+                return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+            try:
+                async with self.bot.pool.acquire() as conn:
+                    async with conn.cursor() as cur:
+                        await cur.execute("SELECT channelID, emoji FROM autoreact WHERE guildID=%s", (guild_id,))
+                        rows = await cur.fetchall() or []
+                items = [{"channel_id": str(r[0]), "emoji": r[1]} for r in rows]
+                return web.json_response({"success": True, "rules": items}, status=200)
+            except Exception:
+                logger.exception("IPC autoreact list failed")
+                return web.json_response({"success": False, "code": "list_failed"}, status=500)
+
+        async def _handle_autoreact_set(self, request: web.Request) -> web.Response:
+            if not self._auth(request):
+                return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+            data = await self._json(request)
+            try:
+                guild_id = int(data.get("guild_id"))
+                channel_id = int(data.get("channel_id"))
+                emoji = (data.get("emoji") or "").strip()
+            except Exception:
+                return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+            if not emoji:
+                return web.json_response({"success": False, "code": "invalid_emoji"}, status=400)
+            try:
+                g = self.bot.get_guild(guild_id)
+                if g is None:
+                    return web.json_response({"success": False, "code": "guild_not_found"}, status=404)
+                ch = g.get_channel(channel_id)
+                if ch is None:
+                    return web.json_response({"success": False, "code": "channel_not_found"}, status=404)
+                async with self.bot.pool.acquire() as conn:
+                    async with conn.cursor() as cur:
+                        # Upsert: Lösche evtl. Altregel, füge neue ein
+                        await cur.execute("DELETE FROM autoreact WHERE guildID=%s AND channelID=%s", (guild_id, channel_id))
+                        await cur.execute("INSERT INTO autoreact (guildID, channelID, emoji) VALUES (%s,%s,%s)", (guild_id, channel_id, emoji))
+                return web.json_response({"success": True}, status=200)
+            except Exception:
+                logger.exception("IPC autoreact set failed")
+                return web.json_response({"success": False, "code": "set_failed"}, status=500)
+
+        async def _handle_autoreact_delete(self, request: web.Request) -> web.Response:
+            if not self._auth(request):
+                return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+            data = await self._json(request)
+            try:
+                guild_id = int(data.get("guild_id"))
+                channel_id = int(data.get("channel_id"))
+            except Exception:
+                return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+            try:
+                async with self.bot.pool.acquire() as conn:
+                    async with conn.cursor() as cur:
+                        await cur.execute("DELETE FROM autoreact WHERE guildID=%s AND channelID=%s", (guild_id, channel_id))
+                        deleted = cur.rowcount or 0
+                return web.json_response({"success": True, "deleted": int(deleted)}, status=200)
+            except Exception:
+                logger.exception("IPC autoreact delete failed")
+                return web.json_response({"success": False, "code": "delete_failed"}, status=500)
+
+        # =============================
+        #       Community Goals
+        # =============================
+
+        async def _serialize_goal(self, goal_row, cond_rows):
+            try:
+                return {
+                    "goal_id": int(goal_row[0]),
+                    "guild_id": str(goal_row[1]),
+                    "started_at": int(goal_row[2] or 0),
+                    "ends_at": int(goal_row[3] or 0),
+                    "reward_role_id": str(goal_row[4]) if goal_row[4] else None,
+                    "reward_text": goal_row[5],
+                    "active": bool(goal_row[6]),
+                    "channel_id": str(goal_row[7]) if goal_row[7] else None,
+                    "message_id": str(goal_row[8]) if goal_row[8] else None,
+                    "conditions": [
+                        {"type": c[0], "target": int(c[1] or 0), "progress": int(c[2] or 0)} for c in cond_rows
+                    ],
+                }
+            except Exception:
+                return None
+
+        async def _handle_goals_list(self, request: web.Request) -> web.Response:
+            if not self._auth(request):
+                return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+            data = await self._json(request)
+            try:
+                guild_id = int(data.get("guild_id"))
+                include_finished = bool(data.get("include_finished", True))
+            except Exception:
+                return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+            try:
+                async with self.bot.pool.acquire() as conn:
+                    async with conn.cursor() as cur:
+                        if include_finished:
+                            await cur.execute("SELECT id, guild_id, started_at, ends_at, reward_role_id, reward_text, active, channel_id, msg_id FROM community_goals WHERE guild_id=%s ORDER BY started_at DESC", (guild_id,))
+                        else:
+                            await cur.execute("SELECT id, guild_id, started_at, ends_at, reward_role_id, reward_text, active, channel_id, msg_id FROM community_goals WHERE guild_id=%s AND active=TRUE ORDER BY started_at DESC", (guild_id,))
+                        rows = await cur.fetchall() or []
+                        out = []
+                        for r in rows:
+                            await cur.execute("SELECT type, target, progress FROM community_goal_conditions WHERE goal_id=%s", (int(r[0]),))
+                            conds = await cur.fetchall() or []
+                            item = await self._serialize_goal(r, conds)
+                            if item:
+                                out.append(item)
+                return web.json_response({"success": True, "goals": out}, status=200)
+            except Exception:
+                logger.exception("IPC goals list failed")
+                return web.json_response({"success": False, "code": "list_failed"}, status=500)
+
+        async def _handle_goals_status(self, request: web.Request) -> web.Response:
+            if not self._auth(request):
+                return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+            data = await self._json(request)
+            try:
+                guild_id = int(data.get("guild_id"))
+            except Exception:
+                return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+            try:
+                async with self.bot.pool.acquire() as conn:
+                    async with conn.cursor() as cur:
+                        await cur.execute("SELECT id, guild_id, started_at, ends_at, reward_role_id, reward_text, active, channel_id, msg_id FROM community_goals WHERE guild_id=%s AND active=TRUE ORDER BY started_at DESC LIMIT 1", (guild_id,))
+                        row = await cur.fetchone()
+                        if not row:
+                            return web.json_response({"success": True, "active_goal": None}, status=200)
+                        goal_id = int(row[0])
+                        await cur.execute("SELECT type, target, progress FROM community_goal_conditions WHERE goal_id=%s", (goal_id,))
+                        conds = await cur.fetchall() or []
+                item = await self._serialize_goal(row, conds)
+                return web.json_response({"success": True, "active_goal": item}, status=200)
+            except Exception:
+                logger.exception("IPC goals status failed")
+                return web.json_response({"success": False, "code": "status_failed"}, status=500)
+
+        async def _handle_goals_create(self, request: web.Request) -> web.Response:
+            if not self._auth(request):
+                return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+            data = await self._json(request)
+            try:
+                guild_id = int(data.get("guild_id"))
+                channel_id = int(data.get("channel_id"))
+                ends_at = int(data.get("ends_at"))
+                reward_role_id = data.get("reward_role_id")
+                reward_role_id = int(reward_role_id) if reward_role_id is not None else None
+                reward_text = (data.get("reward_text") or None)
+                conditions = data.get("conditions") or []  # list of {type, target}
+                assert isinstance(conditions, list)
+            except Exception:
+                return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+            try:
+                g = self.bot.get_guild(guild_id)
+                if g is None:
+                    return web.json_response({"success": False, "code": "guild_not_found"}, status=404)
+                ch = g.get_channel(channel_id)
+                if ch is None:
+                    return web.json_response({"success": False, "code": "channel_not_found"}, status=404)
+
+                # Embed ähnlich zum Cog erzeugen
+                valid_conds = []
+                for c in conditions:
+                    t = (c.get("type") or "").strip()
+                    try:
+                        target = int(c.get("target"))
+                    except Exception:
+                        target = None
+                    if t and target and target > 0:
+                        valid_conds.append((t, target))
+                if not valid_conds:
+                    return web.json_response({"success": False, "code": "no_conditions"}, status=400)
+
+                try:
+                    from cogs.goals import format_goal_embed
+                    embed = format_goal_embed([(t, v, 0) for t, v in valid_conds], reward_text, ends_at, 0, len(valid_conds), reward_role=(g.get_role(reward_role_id) if reward_role_id else None))
+                except Exception:
+                    # Minimaler Fallback‑Embed
+                    desc = "\n".join([f"- {t}: {v}" for t, v in valid_conds])
+                    embed = discord.Embed(title="🎯 Community Goal", description=desc)
+                msg = await ch.send(embed=embed)
+
+                now_ts = int(asyncio.get_running_loop().time())
+                # DB anlegen
+                async with self.bot.pool.acquire() as conn:
+                    async with conn.cursor() as cur:
+                        await cur.execute("UPDATE community_goals SET active=FALSE WHERE guild_id=%s", (guild_id,))
+                        await cur.execute(
+                            "INSERT INTO community_goals (guild_id, started_at, ends_at, reward_role_id, reward_text, active, channel_id, msg_id) VALUES (%s,%s,%s,%s,%s,TRUE,%s,%s)",
+                            (guild_id, now_ts, ends_at, reward_role_id, reward_text, channel_id, msg.id)
+                        )
+                        await cur.execute("SELECT LAST_INSERT_ID()")
+                        goal_id = (await cur.fetchone())[0]
+                        for t, v in valid_conds:
+                            await cur.execute(
+                                "INSERT INTO community_goal_conditions (goal_id, type, target, progress) VALUES (%s,%s,%s,0)",
+                                (goal_id, t, v)
+                            )
+                        await conn.commit()
+                return web.json_response({"success": True, "goal_id": int(goal_id), "message_id": str(msg.id), "channel_id": str(channel_id)}, status=200)
+            except Exception:
+                logger.exception("IPC goals create failed")
+                return web.json_response({"success": False, "code": "create_failed"}, status=500)
+
+        async def _handle_goals_delete(self, request: web.Request) -> web.Response:
+            if not self._auth(request):
+                return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+            data = await self._json(request)
+            try:
+                guild_id = int(data.get("guild_id"))
+                goal_id = int(data.get("goal_id"))
+            except Exception:
+                return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+            try:
+                async with self.bot.pool.acquire() as conn:
+                    async with conn.cursor() as cur:
+                        # Ownership prüfen
+                        await cur.execute("SELECT guild_id, channel_id, msg_id FROM community_goals WHERE id=%s", (goal_id,))
+                        row = await cur.fetchone()
+                        if not row or int(row[0]) != guild_id:
+                            return web.json_response({"success": False, "code": "not_found"}, status=404)
+                        channel_id = int(row[1] or 0)
+                        msg_id = int(row[2] or 0)
+                        await cur.execute("DELETE FROM community_goal_conditions WHERE goal_id=%s", (goal_id,))
+                        await cur.execute("DELETE FROM community_goals WHERE id=%s", (goal_id,))
+                        await conn.commit()
+                # Best‑effort Nachricht löschen
+                g = self.bot.get_guild(guild_id)
+                if g and channel_id and msg_id:
+                    ch = g.get_channel(channel_id)
+                    try:
+                        if ch:
+                            m = await ch.fetch_message(msg_id)
+                            await m.delete()
+                    except Exception:
+                        pass
+                return web.json_response({"success": True, "deleted": 1}, status=200)
+            except Exception:
+                logger.exception("IPC goals delete failed")
+                return web.json_response({"success": False, "code": "delete_failed"}, status=500)
+
+        async def _handle_goals_activate(self, request: web.Request) -> web.Response:
+            if not self._auth(request):
+                return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+            data = await self._json(request)
+            try:
+                guild_id = int(data.get("guild_id"))
+                goal_id = int(data.get("goal_id"))
+                active = bool(data.get("active", True))
+            except Exception:
+                return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+            try:
+                async with self.bot.pool.acquire() as conn:
+                    async with conn.cursor() as cur:
+                        if active:
+                            await cur.execute("UPDATE community_goals SET active=FALSE WHERE guild_id=%s", (guild_id,))
+                        await cur.execute("UPDATE community_goals SET active=%s WHERE id=%s AND guild_id=%s", (True if active else False, goal_id, guild_id))
+                        await conn.commit()
+                return web.json_response({"success": True, "active": bool(active)}, status=200)
+            except Exception:
+                logger.exception("IPC goals activate failed")
+                return web.json_response({"success": False, "code": "activate_failed"}, status=500)
+
+        # =============================
+        #            Counting
+        # =============================
+
+        async def _handle_counting_get(self, request: web.Request) -> web.Response:
+            if not self._auth(request):
+                return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+            data = await self._json(request)
+            try:
+                guild_id = int(data.get("guild_id"))
+            except Exception:
+                return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+            try:
+                async with self.bot.pool.acquire() as conn:
+                    async with conn.cursor() as cur:
+                        await cur.execute("SELECT channelID, number FROM counter WHERE guildID=%s", (guild_id,))
+                        row = await cur.fetchone()
+                if not row:
+                    return web.json_response({"success": True, "data": {"enabled": False, "channel_id": None, "current": None}}, status=200)
+                return web.json_response({"success": True, "data": {"enabled": True, "channel_id": str(row[0]), "current": int(row[1] or 1)}}, status=200)
+            except Exception:
+                logger.exception("IPC counting get failed")
+                return web.json_response({"success": False, "code": "get_failed"}, status=500)
+
+        async def _handle_counting_set(self, request: web.Request) -> web.Response:
+            if not self._auth(request):
+                return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+            data = await self._json(request)
+            try:
+                guild_id = int(data.get("guild_id"))
+                channel_id = int(data.get("channel_id"))
+            except Exception:
+                return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+            try:
+                g = self.bot.get_guild(guild_id)
+                if g is None:
+                    return web.json_response({"success": False, "code": "guild_not_found"}, status=404)
+                ch = g.get_channel(channel_id)
+                if ch is None:
+                    return web.json_response({"success": False, "code": "channel_not_found"}, status=404)
+                async with self.bot.pool.acquire() as conn:
+                    async with conn.cursor() as cur:
+                        await cur.execute("DELETE FROM counter WHERE guildID=%s", (guild_id,))
+                        await cur.execute("INSERT INTO counter (guildID, channelID, number) VALUES (%s,%s,%s)", (guild_id, channel_id, 1))
+                        await conn.commit()
+                return web.json_response({"success": True, "channel_id": str(channel_id)}, status=200)
+            except Exception:
+                logger.exception("IPC counting set failed")
+                return web.json_response({"success": False, "code": "set_failed"}, status=500)
+
+        async def _handle_counting_disable(self, request: web.Request) -> web.Response:
+            if not self._auth(request):
+                return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+            data = await self._json(request)
+            try:
+                guild_id = int(data.get("guild_id"))
+            except Exception:
+                return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+            try:
+                async with self.bot.pool.acquire() as conn:
+                    async with conn.cursor() as cur:
+                        await cur.execute("DELETE FROM counter WHERE guildID=%s", (guild_id,))
+                        deleted = cur.rowcount or 0
+                        await conn.commit()
+                return web.json_response({"success": True, "disabled": bool(deleted > 0)}, status=200)
+            except Exception:
+                logger.exception("IPC counting disable failed")
+                return web.json_response({"success": False, "code": "disable_failed"}, status=500)
+
+        # =============================
+        #              Tags
+        # =============================
+
+        async def _handle_tags_list(self, request: web.Request) -> web.Response:
+            if not self._auth(request):
+                return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+            data = await self._json(request)
+            try:
+                guild_id = int(data.get("guild_id"))
+            except Exception:
+                return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+            try:
+                async with self.bot.pool.acquire() as conn:
+                    async with conn.cursor() as cur:
+                        await cur.execute("SELECT tagname, tagoutput FROM tags WHERE guildID=%s ORDER BY tagname ASC", (guild_id,))
+                        rows = await cur.fetchall() or []
+                items = [{"name": r[0], "content": r[1]} for r in rows]
+                return web.json_response({"success": True, "tags": items}, status=200)
+            except Exception:
+                logger.exception("IPC tags list failed")
+                return web.json_response({"success": False, "code": "list_failed"}, status=500)
+
+        async def _handle_tags_get(self, request: web.Request) -> web.Response:
+            if not self._auth(request):
+                return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+            data = await self._json(request)
+            try:
+                guild_id = int(data.get("guild_id"))
+                name = (data.get("name") or "").strip()
+            except Exception:
+                return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+            try:
+                async with self.bot.pool.acquire() as conn:
+                    async with conn.cursor() as cur:
+                        await cur.execute("SELECT tagname, tagoutput FROM tags WHERE guildID=%s AND tagname=%s", (guild_id, name))
+                        row = await cur.fetchone()
+                if not row:
+                    return web.json_response({"success": False, "code": "not_found"}, status=404)
+                return web.json_response({"success": True, "tag": {"name": row[0], "content": row[1]}}, status=200)
+            except Exception:
+                logger.exception("IPC tags get failed")
+                return web.json_response({"success": False, "code": "get_failed"}, status=500)
+
+        async def _handle_tags_set(self, request: web.Request) -> web.Response:
+            if not self._auth(request):
+                return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+            data = await self._json(request)
+            try:
+                guild_id = int(data.get("guild_id"))
+                name = (data.get("name") or "").strip()
+                content = (data.get("content") or "").strip()
+            except Exception:
+                return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+            if not name or not content:
+                return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+            try:
+                async with self.bot.pool.acquire() as conn:
+                    async with conn.cursor() as cur:
+                        # Upsert: falls vorhanden → Update, sonst Insert
+                        await cur.execute("SELECT 1 FROM tags WHERE guildID=%s AND tagname=%s", (guild_id, name))
+                        exists = await cur.fetchone()
+                        if exists:
+                            await cur.execute("UPDATE tags SET tagoutput=%s WHERE guildID=%s AND tagname=%s", (content, guild_id, name))
+                        else:
+                            await cur.execute("INSERT INTO tags (guildID, tagname, tagoutput) VALUES (%s,%s,%s)", (guild_id, name, content))
+                        await conn.commit()
+                return web.json_response({"success": True}, status=200)
+            except Exception:
+                logger.exception("IPC tags set failed")
+                return web.json_response({"success": False, "code": "set_failed"}, status=500)
+
+        async def _handle_tags_delete(self, request: web.Request) -> web.Response:
+            if not self._auth(request):
+                return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+            data = await self._json(request)
+            try:
+                guild_id = int(data.get("guild_id"))
+                name = (data.get("name") or "").strip()
+            except Exception:
+                return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+            try:
+                async with self.bot.pool.acquire() as conn:
+                    async with conn.cursor() as cur:
+                        await cur.execute("DELETE FROM tags WHERE guildID=%s AND tagname=%s", (guild_id, name))
+                        deleted = cur.rowcount or 0
+                        await conn.commit()
+                if deleted <= 0:
+                    return web.json_response({"success": False, "code": "not_found"}, status=404)
+                return web.json_response({"success": True, "deleted": int(deleted)}, status=200)
+            except Exception:
+                logger.exception("IPC tags delete failed")
+                return web.json_response({"success": False, "code": "delete_failed"}, status=500)
+
+        # =============================
+        #            Birthday
+        # =============================
+
+        async def _birthday_defaults(self):
+            return {
+                "channel_id": None,
+                "message_template": "Alles Gute zum Geburtstag, {mention}!",
+                "send_hour": 9,
+                "send_minute": 0,
+                "tz_name": "Europe/Berlin",
+                "use_embed": True,
+                "enabled": True,
+            }
+
+        async def _handle_birthday_get(self, request: web.Request) -> web.Response:
+            if not self._auth(request):
+                return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+            data = await self._json(request)
+            try:
+                guild_id = int(data.get("guild_id"))
+            except Exception:
+                return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+            try:
+                out = await self._birthday_defaults()
+                async with self.bot.pool.acquire() as conn:
+                    async with conn.cursor() as cur:
+                        await cur.execute(
+                            "SELECT channel_id, message_template, send_hour, send_minute, tz_name, use_embed, enabled FROM birthday_settings WHERE guild_id=%s",
+                            (guild_id,)
+                        )
+                        row = await cur.fetchone()
+                if row:
+                    out = {
+                        "channel_id": (str(row[0]) if row[0] else None),
+                        "message_template": row[1] or out["message_template"],
+                        "send_hour": int(row[2] if row[2] is not None else out["send_hour"]),
+                        "send_minute": int(row[3] if row[3] is not None else out["send_minute"]),
+                        "tz_name": row[4] or out["tz_name"],
+                        "use_embed": bool(int(row[5]) if row[5] is not None else (1 if out["use_embed"] else 0)),
+                        "enabled": bool(int(row[6]) if row[6] is not None else (1 if out["enabled"] else 0)),
+                    }
+                return web.json_response({"success": True, "config": out}, status=200)
+            except Exception:
+                logger.exception("IPC birthday get failed")
+                return web.json_response({"success": False, "code": "get_failed"}, status=500)
+
+        async def _handle_birthday_set(self, request: web.Request) -> web.Response:
+            if not self._auth(request):
+                return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+            data = await self._json(request)
+            try:
+                guild_id = int(data.get("guild_id"))
+            except Exception:
+                return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+            # Optional fields
+            ch = data.get("channel_id")
+            channel_id = int(ch) if ch is not None else None
+            msg_tpl = data.get("message_template")
+            send_hour = data.get("send_hour")
+            send_minute = data.get("send_minute")
+            tz_name = data.get("tz_name")
+            use_embed = data.get("use_embed")
+            try:
+                async with self.bot.pool.acquire() as conn:
+                    async with conn.cursor() as cur:
+                        # Ensure row exists with defaults
+                        await cur.execute(
+                            "INSERT INTO birthday_settings (guild_id, channel_id, message_template, send_hour, send_minute, tz_name, use_embed, enabled) VALUES (%s,%s,%s,%s,%s,%s,%s,1) ON DUPLICATE KEY UPDATE guild_id=guild_id",
+                            (guild_id, None, "", 9, 0, "Europe/Berlin", 1)
+                        )
+                        if channel_id is not None:
+                            await cur.execute("UPDATE birthday_settings SET channel_id=%s WHERE guild_id=%s", (channel_id, guild_id))
+                        if isinstance(msg_tpl, str):
+                            await cur.execute("UPDATE birthday_settings SET message_template=%s WHERE guild_id=%s", (msg_tpl, guild_id))
+                        if send_hour is not None and send_minute is not None:
+                            await cur.execute("UPDATE birthday_settings SET send_hour=%s, send_minute=%s WHERE guild_id=%s", (int(send_hour), int(send_minute), guild_id))
+                        if isinstance(tz_name, str) and tz_name:
+                            await cur.execute("UPDATE birthday_settings SET tz_name=%s WHERE guild_id=%s", (tz_name, guild_id))
+                        if use_embed is not None:
+                            await cur.execute("UPDATE birthday_settings SET use_embed=%s WHERE guild_id=%s", (1 if bool(use_embed) else 0, guild_id))
+                        await conn.commit()
+                return web.json_response({"success": True}, status=200)
+            except Exception:
+                logger.exception("IPC birthday set failed")
+                return web.json_response({"success": False, "code": "set_failed"}, status=500)
+
+        async def _handle_birthday_enabled(self, request: web.Request) -> web.Response:
+            if not self._auth(request):
+                return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+            data = await self._json(request)
+            try:
+                guild_id = int(data.get("guild_id"))
+                enabled = bool(data.get("enabled", True))
+            except Exception:
+                return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+            try:
+                async with self.bot.pool.acquire() as conn:
+                    async with conn.cursor() as cur:
+                        await cur.execute(
+                            "INSERT INTO birthday_settings (guild_id, enabled) VALUES (%s, %s) ON DUPLICATE KEY UPDATE enabled=VALUES(enabled)",
+                            (guild_id, 1 if enabled else 0)
+                        )
+                        await conn.commit()
+                return web.json_response({"success": True, "enabled": enabled}, status=200)
+            except Exception:
+                logger.exception("IPC birthday enabled failed")
+                return web.json_response({"success": False, "code": "enable_failed"}, status=500)
 
     async def _handle_categories(self, request: web.Request) -> web.Response:
         """Liefert nur Kategorien (CategoryChannel) einer Guild."""
