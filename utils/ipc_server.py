@@ -482,6 +482,8 @@ class BotIPC:
             web.post("/ipc/backups/delete", self._handle_backup_delete2),
             web.post("/ipc/backups/restore", self._handle_backup_restore2),
             web.post("/ipc/backups/status", self._handle_backup_status2),
+            web.post("/ipc/backups/export", self._handle_backup_export2),
+            web.post("/ipc/backups/import", self._handle_backup_import2),
             # Notifier (YouTube/Twitch)
             web.post("/ipc/notifier/subscribe", self._handle_notifier_subscribe),
             web.post("/ipc/notifier/unsubscribe", self._handle_notifier_unsubscribe),
@@ -1676,12 +1678,18 @@ class BotIPC:
             code = (data.get("code") or "").strip()
             async with self.bot.pool.acquire() as conn, conn.cursor() as cur:
                 await cur.execute(
-                    "SELECT code, guild_id, created_at, includes, version, size_bytes FROM backups WHERE code=%s",
+                    "SELECT code, guild_id, created_at, includes, version, size_bytes, `hash` FROM backups WHERE code=%s",
                     (code,),
                 )
                 row = await cur.fetchone()
             if not row or int(row[1]) != guild_id:
                 return web.json_response({"success": False, "code": "not_found"}, status=404)
+            # Hash ggf. in hex serialisieren (BINARY(16) in DB)
+            _hash = row[6]
+            try:
+                hash_hex = _hash.hex() if isinstance(_hash, (bytes, bytearray, memoryview)) else str(_hash)
+            except Exception:
+                hash_hex = str(_hash)
             return web.json_response({
                 "success": True,
                 "data": {
@@ -1691,6 +1699,7 @@ class BotIPC:
                     "includes": row[3],
                     "version": int(row[4]),
                     "size_bytes": int(row[5]),
+                    "hash": hash_hex,
                 }
             }, status=200)
         except Exception:
@@ -1762,6 +1771,96 @@ class BotIPC:
         except Exception:
             logger.exception("IPC backup status failed")
             return web.json_response({"success": False, "code": "status_failed"}, status=500)
+
+
+    async def _handle_backup_export2(self, request: web.Request) -> web.Response:
+        """Exportiert ein Backup als Bytes (Base64) über IPC.
+
+        Request JSON: { guild_id:int, code:str, fmt:str in {"zst","gz","json"} }
+        Response (200): { success:true, filename:str, data_b64:str }
+        Fehler: 401 unauthorized, 404 not_found, 503 cog_unavailable, 500 export_failed
+        """
+        if not self._auth(request):
+            return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+        data = await self._json(request)
+        try:
+            guild_id = int(data.get("guild_id"))
+            code = (data.get("code") or "").strip()
+            fmt = (data.get("fmt") or "zst").strip().lower()
+
+            # Gültige Guild + Code-Zugehörigkeit prüfen
+            g = self.bot.get_guild(guild_id)
+            if g is None:
+                return web.json_response({"success": False, "code": "guild_not_found"}, status=404)
+
+            cog = self.bot.get_cog("BackupCog")
+            if cog is None:
+                return web.json_response({"success": False, "code": "cog_unavailable"}, status=503)
+
+            async with self.bot.pool.acquire() as conn, conn.cursor() as cur:
+                await cur.execute("SELECT guild_id FROM backups WHERE code=%s", (code,))
+                row = await cur.fetchone()
+            if not row or int(row[0]) != guild_id:
+                return web.json_response({"success": False, "code": "not_found"}, status=404)
+
+            filename, raw_bytes = await cog._export_backup_bytes(code, fmt=fmt)
+
+            # Base64 für sicheren Transport über JSON
+            b64 = base64.b64encode(raw_bytes).decode("ascii")
+            return web.json_response({"success": True, "filename": filename, "data_b64": b64}, status=200)
+        except Exception:
+            logger.exception("IPC backup export failed")
+            return web.json_response({"success": False, "code": "export_failed"}, status=500)
+
+    async def _handle_backup_import2(self, request: web.Request) -> web.Response:
+        """Importiert ein Backup vom Client (Base64‑Bytes) in die DB.
+
+        Request JSON: { guild_id:int, overwrite:bool, file_b64:str }
+        Response (200): { success:true, code:str }
+        Fehler: 401 unauthorized, 400 invalid_payload, 404 guild_not_found, 503 cog_unavailable, 500 import_failed
+        """
+        if not self._auth(request):
+            return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+        data = await self._json(request)
+        try:
+            guild_id_raw = data.get("guild_id")
+            file_b64 = data.get("file_b64")
+            overwrite = bool(data.get("overwrite", False))
+
+            if guild_id_raw is None or not isinstance(file_b64, str) or len(file_b64) == 0:
+                return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+
+            guild_id = int(guild_id_raw)
+
+            g = self.bot.get_guild(guild_id)
+            if g is None:
+                return web.json_response({"success": False, "code": "guild_not_found"}, status=404)
+
+            cog = self.bot.get_cog("BackupCog")
+            if cog is None:
+                return web.json_response({"success": False, "code": "cog_unavailable"}, status=503)
+
+            try:
+                raw = base64.b64decode(file_b64, validate=True)
+            except Exception:
+                return web.json_response({"success": False, "code": "invalid_base64"}, status=400)
+
+            # Weiche Größenbegrenzung (50 MiB)
+            if len(raw) > 50 * 1024 * 1024:
+                return web.json_response({"success": False, "code": "file_too_large"}, status=413)
+
+            code = await cog._import_backup_bytes(raw, guild_id=guild_id, overwrite=overwrite)
+            # Optional: DB-Eintrag prüfen/reparieren wie im Slash-Command
+            try:
+                await cog._verify_and_fix_db_entry(code)
+            except Exception:
+                # Kein Hard-Fail – weitergeben, aber loggen
+                logger.warning("verify_and_fix_db_entry failed for code %s", code)
+
+            return web.json_response({"success": True, "code": code}, status=200)
+        except Exception:
+            logger.exception("IPC backup import failed")
+            return web.json_response({"success": False, "code": "import_failed"}, status=500)
 
 
     # (dead nested code removed - all handlers are class-level methods above)

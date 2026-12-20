@@ -7,6 +7,8 @@ from threading import RLock
 from concurrent.futures import TimeoutError as FuturesTimeoutError
 from datetime import datetime, timezone, timedelta
 from flask import Blueprint, jsonify, request, current_app, send_file
+import json
+from io import BytesIO
 import discord
 from api.auth import require_service_auth, get_expected_api_key
 from api.db import api_db
@@ -5381,6 +5383,64 @@ def get_backup_detail(guild_id: int, code: str):
     except Exception:
         logger.exception("IPC backup detail failed for guild %s", guild_id)
         return jsonify(success=False, error="IPC unavailable"), 503
+    # Bei Erfolg: Antwort anreichern (Export-Links, Includes-Liste, Dateinamen, Mimetypes)
+    if status_code == 200 and isinstance(data, dict) and data.get("success") and isinstance(data.get("data"), dict):
+        d = dict(data["data"])  # flache Kopie
+        includes_raw = (d.get("includes") or "").strip()
+        includes_list = [p.strip() for p in includes_raw.split(",") if p.strip()] if includes_raw else []
+
+        # Erwartete Dateinamen wie im Export: astra-backup_<code>_v<version>.<ext>
+        code_val = d.get("code") or code
+        version_val = int(d.get("version") or 0)
+        filenames = {
+            "zst": f"astra-backup_{code_val}_v{version_val}.zst.json",
+            "gz": f"astra-backup_{code_val}_v{version_val}.gz.json",
+            "json": f"astra-backup_{code_val}_v{version_val}.json",
+        }
+        mimetypes = {
+            "zst": "application/zstd",
+            "gz": "application/gzip",
+            "json": "application/json",
+        }
+        base = request.url_root.rstrip("/")
+        export_urls = {
+            fmt: f"{base}/backups/{guild_id}/{code_val}/export?fmt={fmt}"
+            for fmt in ("zst", "gz", "json")
+        }
+
+        d["includes_list"] = includes_list
+        d["export"] = {
+            "urls": export_urls,
+            "filenames": filenames,
+            "mimetypes": mimetypes,
+            "available_formats": ["zst", "gz", "json"],
+        }
+
+        # Optional: kompletten Payload (Rollen/Channels/Overwrites) mitliefern, wenn ?full=1|true gesetzt
+        full_q = str(request.args.get("full", "")).lower()
+        if full_q in {"1", "true", "yes", "on"}:
+            try:
+                st2, ex = _ipc_request(
+                    "/ipc/backups/export",
+                    {"guild_id": guild_id, "code": code_val, "fmt": "json"},
+                    timeout=30.0,
+                )
+                if st2 == 200 and isinstance(ex, dict) and ex.get("success") and isinstance(ex.get("data_b64"), str):
+                    raw = base64.b64decode(ex["data_b64"], validate=True)
+                    # JSON-Inhalt in Objekt wandeln; es ist ein reiner JSON-Dump
+                    try:
+                        payload_obj = json.loads(raw.decode("utf-8"))
+                    except Exception:
+                        # Falls BOM/Encoding-Kantenfälle o. ä.
+                        payload_obj = json.loads(raw.decode("utf-8", errors="replace"))
+                    d["payload"] = payload_obj
+                else:
+                    # IPC-Fehler sauber durchreichen als Hinweisfeld
+                    d["payload_error"] = {"status": st2, "data": ex}
+            except Exception:
+                logger.exception("IPC backup export (inline full) failed for guild %s", guild_id)
+                d["payload_error"] = {"status": 503, "error": "IPC unavailable"}
+        data["data"] = d
     return jsonify(data), status_code
 
 
@@ -5449,6 +5509,103 @@ def get_backup_status(guild_id: int):
     except Exception:
         logger.exception("IPC backup status failed for guild %s", guild_id)
         return jsonify(success=False, error="IPC unavailable"), 503
+    return jsonify(data), status_code
+
+
+# Neu: Backup-Export (Datei)
+@api_bp.route("/backups/<int:guild_id>/<code>/export", methods=["GET"]) 
+@require_service_auth
+def get_backup_export(guild_id: int, code: str):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+    _, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+
+    fmt = (request.args.get("fmt") or "zst").strip().lower()
+    try:
+        status_code, data = _ipc_request(
+            "/ipc/backups/export",
+            {"guild_id": guild_id, "code": code, "fmt": fmt},
+            timeout=30.0,
+        )
+    except Exception:
+        logger.exception("IPC backup export failed for guild %s", guild_id)
+        return jsonify(success=False, error="IPC unavailable"), 503
+
+    if status_code != 200 or not isinstance(data, dict) or not data.get("success"):
+        # Fehler unverändert durchreichen
+        return jsonify(data), status_code
+
+    try:
+        raw = base64.b64decode(data.get("data_b64") or "", validate=True)
+    except Exception:
+        return jsonify(success=False, error="Invalid data from IPC"), 502
+
+    filename = data.get("filename") or f"{code}.{fmt}.json"
+    # Mimetype heuristisch bestimmen
+    mime = "application/octet-stream"
+    fn_lower = filename.lower()
+    if fn_lower.endswith(".zst.json"):
+        mime = "application/zstd"
+    elif fn_lower.endswith(".gz.json"):
+        mime = "application/gzip"
+    elif fn_lower.endswith(".json"):
+        mime = "application/json"
+
+    return send_file(BytesIO(raw), as_attachment=True, download_name=filename, mimetype=mime)
+
+
+# Neu: Backup-Import (Datei hochladen)
+@api_bp.route("/backups/<int:guild_id>/import", methods=["POST"]) 
+@require_service_auth
+def post_backup_import(guild_id: int):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+    _, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+
+    overwrite = False
+    # overwrite aus Form, Query oder JSON erlauben
+    if request.form and "overwrite" in request.form:
+        overwrite = str(request.form.get("overwrite")).lower() in {"1", "true", "yes", "on"}
+    elif request.args and "overwrite" in request.args:
+        overwrite = str(request.args.get("overwrite")).lower() in {"1", "true", "yes", "on"}
+    else:
+        payload = request.get_json(silent=True) or {}
+        if "overwrite" in payload:
+            overwrite = bool(payload.get("overwrite"))
+
+    # Datei einlesen (multipart bevorzugt, ansonsten Raw-Body)
+    file_bytes: bytes | None = None
+    if hasattr(request, "files") and "file" in request.files:
+        fs = request.files["file"]
+        try:
+            file_bytes = fs.read()
+        except Exception:
+            return jsonify(success=False, error="Failed to read uploaded file"), 400
+    else:
+        try:
+            raw = request.get_data(cache=False)
+            file_bytes = raw if raw else None
+        except Exception:
+            file_bytes = None
+
+    if not file_bytes or len(file_bytes) == 0:
+        return jsonify(success=False, error="No file provided"), 400
+
+    try:
+        b64 = base64.b64encode(file_bytes).decode("ascii")
+        status_code, data = _ipc_request(
+            "/ipc/backups/import",
+            {"guild_id": guild_id, "overwrite": bool(overwrite), "file_b64": b64},
+            timeout=30.0,
+        )
+    except Exception:
+        logger.exception("IPC backup import failed for guild %s", guild_id)
+        return jsonify(success=False, error="IPC unavailable"), 503
+
     return jsonify(data), status_code
 
 
