@@ -5192,11 +5192,11 @@ def list_giveaways_active(guild_id: int):
     if err:
         return err
     try:
-        res = _ipc_request("/ipc/giveaways/list", {"guild_id": guild_id, "include_ended": False})
+        status_code, data = _ipc_request("/ipc/giveaways/list", {"guild_id": guild_id, "include_ended": False})
     except Exception:
         logger.exception("IPC list giveaways failed (active) for guild %s", guild_id)
         return jsonify(success=False, error="IPC unavailable"), 503
-    return jsonify(res), 200 if res.get("success") else 500
+    return jsonify(data), status_code
 
 
 @api_bp.route("/giveaways/<int:guild_id>/ended", methods=["GET"]) 
@@ -5208,11 +5208,11 @@ def list_giveaways_ended(guild_id: int):
     if err:
         return err
     try:
-        res = _ipc_request("/ipc/giveaways/list", {"guild_id": guild_id, "include_ended": True})
+        status_code, data = _ipc_request("/ipc/giveaways/list", {"guild_id": guild_id, "include_ended": True})
     except Exception:
         logger.exception("IPC list giveaways failed (ended) for guild %s", guild_id)
         return jsonify(success=False, error="IPC unavailable"), 503
-    return jsonify(res), 200 if res.get("success") else 500
+    return jsonify(data), status_code
 
 
 @api_bp.route("/giveaways/<int:guild_id>", methods=["POST"]) 
@@ -5251,11 +5251,11 @@ def create_giveaway(guild_id: int):
         "messages_required": messages_required,
     }
     try:
-        res = _ipc_request("/ipc/giveaways/create", req, timeout=10.0)
+        status_code, data = _ipc_request("/ipc/giveaways/create", req, timeout=10.0)
     except Exception:
         logger.exception("IPC create giveaway failed for guild %s", guild_id)
         return jsonify(success=False, error="IPC unavailable"), 503
-    return jsonify(res), 200 if res.get("success") else 500
+    return jsonify(data), status_code
 
 
 @api_bp.route("/giveaways/<int:guild_id>/<int:message_id>/end", methods=["POST"]) 
@@ -5267,11 +5267,11 @@ def end_giveaway(guild_id: int, message_id: int):
     if err:
         return err
     try:
-        res = _ipc_request("/ipc/giveaways/end", {"guild_id": guild_id, "message_id": message_id})
+        status_code, data = _ipc_request("/ipc/giveaways/end", {"guild_id": guild_id, "message_id": message_id})
     except Exception:
         logger.exception("IPC end giveaway failed for guild %s", guild_id)
         return jsonify(success=False, error="IPC unavailable"), 503
-    return jsonify(res), 200 if res.get("success") else 500
+    return jsonify(data), status_code
 
 
 @api_bp.route("/giveaways/<int:guild_id>/<int:message_id>/cancel", methods=["POST"]) 
@@ -5283,11 +5283,11 @@ def cancel_giveaway(guild_id: int, message_id: int):
     if err:
         return err
     try:
-        res = _ipc_request("/ipc/giveaways/cancel", {"guild_id": guild_id, "message_id": message_id})
+        status_code, data = _ipc_request("/ipc/giveaways/cancel", {"guild_id": guild_id, "message_id": message_id})
     except Exception:
         logger.exception("IPC cancel giveaway failed for guild %s", guild_id)
         return jsonify(success=False, error="IPC unavailable"), 503
-    return jsonify(res), 200 if res.get("success") else 500
+    return jsonify(data), status_code
 
 
 @api_bp.route("/giveaways/<int:guild_id>/<int:message_id>/reroll", methods=["POST"]) 
@@ -5299,11 +5299,11 @@ def reroll_giveaway(guild_id: int, message_id: int):
     if err:
         return err
     try:
-        res = _ipc_request("/ipc/giveaways/reroll", {"guild_id": guild_id, "message_id": message_id})
+        status_code, data = _ipc_request("/ipc/giveaways/reroll", {"guild_id": guild_id, "message_id": message_id})
     except Exception:
         logger.exception("IPC reroll giveaway failed for guild %s", guild_id)
         return jsonify(success=False, error="IPC unavailable"), 503
-    return jsonify(res), 200 if res.get("success") else 500
+    return jsonify(data), status_code
 
 
 @api_bp.route("/giveaways/<int:guild_id>/<int:message_id>", methods=["GET"]) 
@@ -5361,11 +5361,11 @@ def list_backups(guild_id: int):
     if err:
         return err
     try:
-        res = _ipc_request("/ipc/backups/list", {"guild_id": guild_id})
+        status_code, data = _ipc_request("/ipc/backups/list", {"guild_id": guild_id})
     except Exception:
         logger.exception("IPC list backups failed for guild %s", guild_id)
         return jsonify(success=False, error="IPC unavailable"), 503
-    return jsonify(res), 200 if res.get("success") else 500
+    return jsonify(data), status_code
 
 
 @api_bp.route("/backups/<int:guild_id>/<code>", methods=["GET"]) 
@@ -5377,12 +5377,11 @@ def get_backup_detail(guild_id: int, code: str):
     if err:
         return err
     try:
-        res = _ipc_request("/ipc/backups/detail", {"guild_id": guild_id, "code": code})
+        status_code, data = _ipc_request("/ipc/backups/detail", {"guild_id": guild_id, "code": code})
     except Exception:
         logger.exception("IPC backup detail failed for guild %s", guild_id)
         return jsonify(success=False, error="IPC unavailable"), 503
-    http = 200 if res.get("success") else (404 if res.get("code") == "not_found" else 500)
-    return jsonify(res), http
+    return jsonify(data), status_code
 
 
 @api_bp.route("/backups/<int:guild_id>", methods=["POST"]) 
@@ -5394,11 +5393,11 @@ def post_backup_create(guild_id: int):
     if err:
         return err
     try:
-        res = _ipc_request("/ipc/backups/create", {"guild_id": guild_id}, timeout=20.0)
+        status_code, data = _ipc_request("/ipc/backups/create", {"guild_id": guild_id}, timeout=20.0)
     except Exception:
         logger.exception("IPC backup create failed for guild %s", guild_id)
         return jsonify(success=False, error="IPC unavailable"), 503
-    return jsonify(res), 200 if res.get("success") else 500
+    return jsonify(data), status_code
 
 
 @api_bp.route("/backups/<int:guild_id>/<code>", methods=["DELETE"]) 
@@ -5410,12 +5409,11 @@ def delete_backup(guild_id: int, code: str):
     if err:
         return err
     try:
-        res = _ipc_request("/ipc/backups/delete", {"guild_id": guild_id, "code": code})
+        status_code, data = _ipc_request("/ipc/backups/delete", {"guild_id": guild_id, "code": code})
     except Exception:
         logger.exception("IPC backup delete failed for guild %s", guild_id)
         return jsonify(success=False, error="IPC unavailable"), 503
-    http = 200 if res.get("success") else (404 if res.get("code") == "not_found" else 500)
-    return jsonify(res), http
+    return jsonify(data), status_code
 
 
 @api_bp.route("/backups/<int:guild_id>/<code>/restore", methods=["POST"]) 
@@ -5431,11 +5429,11 @@ def post_backup_restore(guild_id: int, code: str):
     if not confirm:
         return jsonify(success=False, error="Confirmation required"), 400
     try:
-        res = _ipc_request("/ipc/backups/restore", {"guild_id": guild_id, "code": code}, timeout=10.0)
+        status_code, data = _ipc_request("/ipc/backups/restore", {"guild_id": guild_id, "code": code}, timeout=10.0)
     except Exception:
         logger.exception("IPC backup restore failed for guild %s", guild_id)
         return jsonify(success=False, error="IPC unavailable"), 503
-    return jsonify(res), 200 if res.get("success") else 500
+    return jsonify(data), status_code
 
 
 @api_bp.route("/backups/<int:guild_id>/status", methods=["GET"]) 
@@ -5447,11 +5445,11 @@ def get_backup_status(guild_id: int):
     if err:
         return err
     try:
-        res = _ipc_request("/ipc/backups/status", {"guild_id": guild_id})
+        status_code, data = _ipc_request("/ipc/backups/status", {"guild_id": guild_id})
     except Exception:
         logger.exception("IPC backup status failed for guild %s", guild_id)
         return jsonify(success=False, error="IPC unavailable"), 503
-    return jsonify(res), 200 if res.get("success") else 500
+    return jsonify(data), status_code
 
 
 # =============================
@@ -5468,11 +5466,11 @@ def get_notifier_subscriptions(guild_id: int):
     if err:
         return err
     try:
-        res = _ipc_request("/ipc/notifier/list", {"guild_id": guild_id})
+        status_code, data = _ipc_request("/ipc/notifier/list", {"guild_id": guild_id})
     except Exception:
         logger.exception("IPC notifier list failed for guild %s", guild_id)
         return jsonify(success=False, error="IPC unavailable"), 503
-    return jsonify(res), 200 if res.get("success") else 500
+    return jsonify(data), status_code
 
 
 @api_bp.route("/notifier/<int:guild_id>/subscriptions", methods=["POST"]) 
@@ -5495,14 +5493,14 @@ def post_notifier_subscribe(guild_id: int):
     if platform not in {"youtube", "twitch"} or not content_id:
         return jsonify(success=False, error="Invalid platform or content_id"), 400
     try:
-        res = _ipc_request(
+        status_code, data = _ipc_request(
             "/ipc/notifier/subscribe",
             {"guild_id": guild_id, "platform": platform, "channel_id": channel_id, "content_id": content_id, "ping_role_id": ping_role_id},
         )
     except Exception:
         logger.exception("IPC notifier subscribe failed for guild %s", guild_id)
         return jsonify(success=False, error="IPC unavailable"), 503
-    return jsonify(res), 200 if res.get("success") else 500
+    return jsonify(data), status_code
 
 
 @api_bp.route("/notifier/<int:guild_id>/subscriptions", methods=["DELETE"]) 
@@ -5523,14 +5521,14 @@ def delete_notifier_subscription(guild_id: int):
     if platform not in {"youtube", "twitch"} or not content_id:
         return jsonify(success=False, error="Invalid platform or content_id"), 400
     try:
-        res = _ipc_request(
+        status_code, data = _ipc_request(
             "/ipc/notifier/unsubscribe",
             {"guild_id": guild_id, "platform": platform, "channel_id": channel_id, "content_id": content_id},
         )
     except Exception:
         logger.exception("IPC notifier unsubscribe failed for guild %s", guild_id)
         return jsonify(success=False, error="IPC unavailable"), 503
-    return jsonify(res), 200 if res.get("success") else 500
+    return jsonify(data), status_code
 
 
 @api_bp.route("/notifier/<int:guild_id>/platform/<string:platform>/enabled", methods=["POST"]) 
@@ -5547,14 +5545,14 @@ def post_notifier_enable(guild_id: int, platform: str):
     if platform not in {"youtube", "twitch"}:
         return jsonify(success=False, error="Invalid platform"), 400
     try:
-        res = _ipc_request(
+        status_code, data = _ipc_request(
             "/ipc/notifier/enable",
             {"guild_id": guild_id, "platform": platform, "enabled": enabled},
         )
     except Exception:
         logger.exception("IPC notifier enable failed for guild %s", guild_id)
         return jsonify(success=False, error="IPC unavailable"), 503
-    return jsonify(res), 200 if res.get("success") else 500
+    return jsonify(data), status_code
 
 
 # =============================
