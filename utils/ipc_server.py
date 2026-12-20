@@ -506,10 +506,10 @@ class BotIPC:
             web.post("/ipc/counting/set", self._handle_counting_set2),
             web.post("/ipc/counting/disable", self._handle_counting_disable2),
             # Tags / Custom Commands
-            web.post("/ipc/tags/list", self._handle_tags_list),
-            web.post("/ipc/tags/get", self._handle_tags_get),
-            web.post("/ipc/tags/set", self._handle_tags_set),
-            web.post("/ipc/tags/delete", self._handle_tags_delete),
+            web.post("/ipc/tags/list", self._handle_tags_list2),
+            web.post("/ipc/tags/get", self._handle_tags_get2),
+            web.post("/ipc/tags/set", self._handle_tags_set2),
+            web.post("/ipc/tags/delete", self._handle_tags_delete2),
             # Birthday (server settings)
             web.post("/ipc/birthday/get", self._handle_birthday_get),
             web.post("/ipc/birthday/set", self._handle_birthday_set),
