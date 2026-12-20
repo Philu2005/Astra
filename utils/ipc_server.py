@@ -511,9 +511,9 @@ class BotIPC:
             web.post("/ipc/tags/set", self._handle_tags_set2),
             web.post("/ipc/tags/delete", self._handle_tags_delete2),
             # Birthday (server settings)
-            web.post("/ipc/birthday/get", self._handle_birthday_get),
-            web.post("/ipc/birthday/set", self._handle_birthday_set),
-            web.post("/ipc/birthday/enabled", self._handle_birthday_enabled),
+            web.post("/ipc/birthday/get", self._handle_birthday_get2),
+            web.post("/ipc/birthday/set", self._handle_birthday_set2),
+            web.post("/ipc/birthday/enabled", self._handle_birthday_enabled2),
         ])
         self._runner = web.AppRunner(app)
         await self._runner.setup()
