@@ -496,11 +496,11 @@ class BotIPC:
             web.post("/ipc/autoreact/set", self._handle_autoreact_set2),
             web.post("/ipc/autoreact/delete", self._handle_autoreact_delete2),
             # Community Goals
-            web.post("/ipc/goals/list", self._handle_goals_list),
-            web.post("/ipc/goals/status", self._handle_goals_status),
-            web.post("/ipc/goals/create", self._handle_goals_create),
-            web.post("/ipc/goals/delete", self._handle_goals_delete),
-            web.post("/ipc/goals/activate", self._handle_goals_activate),
+            web.post("/ipc/goals/list", self._handle_goals_list2),
+            web.post("/ipc/goals/status", self._handle_goals_status2),
+            web.post("/ipc/goals/create", self._handle_goals_create2),
+            web.post("/ipc/goals/delete", self._handle_goals_delete2),
+            web.post("/ipc/goals/activate", self._handle_goals_activate2),
             # Counting
             web.post("/ipc/counting/get", self._handle_counting_get),
             web.post("/ipc/counting/set", self._handle_counting_set),
@@ -877,6 +877,199 @@ class BotIPC:
         except Exception:
             logger.exception("IPC autoreact delete failed (v2)")
             return web.json_response({"success": False, "code": "delete_failed"}, status=500)
+
+    # =============================
+    #        Community Goals v2
+    # =============================
+
+    async def _serialize_goal_v2(self, goal_row, cond_rows):
+        try:
+            return {
+                "goal_id": int(goal_row[0]),
+                "guild_id": str(goal_row[1]),
+                "started_at": int(goal_row[2] or 0),
+                "ends_at": int(goal_row[3] or 0),
+                "reward_role_id": str(goal_row[4]) if goal_row[4] else None,
+                "reward_text": goal_row[5],
+                "active": bool(goal_row[6]),
+                "channel_id": str(goal_row[7]) if goal_row[7] else None,
+                "message_id": str(goal_row[8]) if goal_row[8] else None,
+                "conditions": [
+                    {"type": c[0], "target": int(c[1] or 0), "progress": int(c[2] or 0)} for c in cond_rows
+                ],
+            }
+        except Exception:
+            return None
+
+    async def _handle_goals_list2(self, request: web.Request) -> web.Response:
+        if not self._auth(request):
+            return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+        data = await self._json(request)
+        try:
+            guild_id = int(data.get("guild_id"))
+            include_finished = bool(data.get("include_finished", True))
+        except Exception:
+            return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+        try:
+            async with self.bot.pool.acquire() as conn:
+                async with conn.cursor() as cur:
+                    if include_finished:
+                        await cur.execute("SELECT id, guild_id, started_at, ends_at, reward_role_id, reward_text, active, channel_id, msg_id FROM community_goals WHERE guild_id=%s ORDER BY started_at DESC", (guild_id,))
+                    else:
+                        await cur.execute("SELECT id, guild_id, started_at, ends_at, reward_role_id, reward_text, active, channel_id, msg_id FROM community_goals WHERE guild_id=%s AND active=TRUE ORDER BY started_at DESC", (guild_id,))
+                    rows = await cur.fetchall() or []
+                    out = []
+                    for r in rows:
+                        await cur.execute("SELECT type, target, progress FROM community_goal_conditions WHERE goal_id=%s", (int(r[0]),))
+                        conds = await cur.fetchall() or []
+                        item = await self._serialize_goal_v2(r, conds)
+                        if item:
+                            out.append(item)
+            return web.json_response({"success": True, "goals": out}, status=200)
+        except Exception:
+            logger.exception("IPC goals list failed (v2)")
+            return web.json_response({"success": False, "code": "list_failed"}, status=500)
+
+    async def _handle_goals_status2(self, request: web.Request) -> web.Response:
+        if not self._auth(request):
+            return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+        data = await self._json(request)
+        try:
+            guild_id = int(data.get("guild_id"))
+        except Exception:
+            return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+        try:
+            async with self.bot.pool.acquire() as conn:
+                async with conn.cursor() as cur:
+                    await cur.execute("SELECT id, guild_id, started_at, ends_at, reward_role_id, reward_text, active, channel_id, msg_id FROM community_goals WHERE guild_id=%s AND active=TRUE ORDER BY started_at DESC LIMIT 1", (guild_id,))
+                    row = await cur.fetchone()
+                    if not row:
+                        return web.json_response({"success": True, "active_goal": None}, status=200)
+                    goal_id = int(row[0])
+                    await cur.execute("SELECT type, target, progress FROM community_goal_conditions WHERE goal_id=%s", (goal_id,))
+                    conds = await cur.fetchall() or []
+            item = await self._serialize_goal_v2(row, conds)
+            return web.json_response({"success": True, "active_goal": item}, status=200)
+        except Exception:
+            logger.exception("IPC goals status failed (v2)")
+            return web.json_response({"success": False, "code": "status_failed"}, status=500)
+
+    async def _handle_goals_create2(self, request: web.Request) -> web.Response:
+        if not self._auth(request):
+            return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+        data = await self._json(request)
+        try:
+            guild_id = int(data.get("guild_id"))
+            channel_id = int(data.get("channel_id"))
+            ends_at = int(data.get("ends_at"))
+            reward_role_id = data.get("reward_role_id")
+            reward_role_id = int(reward_role_id) if reward_role_id is not None else None
+            reward_text = (data.get("reward_text") or None)
+            conditions = data.get("conditions") or []
+            if not isinstance(conditions, list):
+                raise ValueError()
+        except Exception:
+            return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+        try:
+            g = self.bot.get_guild(guild_id)
+            if g is None:
+                return web.json_response({"success": False, "code": "guild_not_found"}, status=404)
+            ch = g.get_channel(channel_id)
+            if ch is None:
+                return web.json_response({"success": False, "code": "channel_not_found"}, status=404)
+            valid_conds = []
+            for c in conditions:
+                t = (c.get("type") or "").strip()
+                try:
+                    target = int(c.get("target"))
+                except Exception:
+                    target = None
+                if t and target and target > 0:
+                    valid_conds.append((t, target))
+            if not valid_conds:
+                return web.json_response({"success": False, "code": "no_conditions"}, status=400)
+            try:
+                from cogs.goals import format_goal_embed
+                embed = format_goal_embed([(t, v, 0) for t, v in valid_conds], reward_text, ends_at, 0, len(valid_conds), reward_role=(g.get_role(reward_role_id) if reward_role_id else None))
+            except Exception:
+                desc = "\n".join([f"- {t}: {v}" for t, v in valid_conds])
+                embed = discord.Embed(title="🎯 Community Goal", description=desc)
+            msg = await ch.send(embed=embed)
+            from datetime import datetime, timezone
+            now_ts = int(datetime.now(timezone.utc).timestamp())
+            async with self.bot.pool.acquire() as conn:
+                async with conn.cursor() as cur:
+                    await cur.execute("UPDATE community_goals SET active=FALSE WHERE guild_id=%s", (guild_id,))
+                    await cur.execute(
+                        "INSERT INTO community_goals (guild_id, started_at, ends_at, reward_role_id, reward_text, active, channel_id, msg_id) VALUES (%s,%s,%s,%s,%s,TRUE,%s,%s)",
+                        (guild_id, now_ts, ends_at, reward_role_id, reward_text, channel_id, msg.id)
+                    )
+                    await cur.execute("SELECT LAST_INSERT_ID()")
+                    goal_id = (await cur.fetchone())[0]
+                    for t, v in valid_conds:
+                        await cur.execute("INSERT INTO community_goal_conditions (goal_id, type, target, progress) VALUES (%s,%s,%s,0)", (goal_id, t, v))
+                    await conn.commit()
+            return web.json_response({"success": True, "goal_id": int(goal_id), "message_id": str(msg.id), "channel_id": str(channel_id)}, status=200)
+        except Exception:
+            logger.exception("IPC goals create failed (v2)")
+            return web.json_response({"success": False, "code": "create_failed"}, status=500)
+
+    async def _handle_goals_delete2(self, request: web.Request) -> web.Response:
+        if not self._auth(request):
+            return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+        data = await self._json(request)
+        try:
+            guild_id = int(data.get("guild_id"))
+            goal_id = int(data.get("goal_id"))
+        except Exception:
+            return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+        try:
+            async with self.bot.pool.acquire() as conn:
+                async with conn.cursor() as cur:
+                    await cur.execute("SELECT guild_id, channel_id, msg_id FROM community_goals WHERE id=%s", (goal_id,))
+                    row = await cur.fetchone()
+                    if not row or int(row[0]) != guild_id:
+                        return web.json_response({"success": False, "code": "not_found"}, status=404)
+                    channel_id = int(row[1] or 0)
+                    msg_id = int(row[2] or 0)
+                    await cur.execute("DELETE FROM community_goal_conditions WHERE goal_id=%s", (goal_id,))
+                    await cur.execute("DELETE FROM community_goals WHERE id=%s", (goal_id,))
+                    await conn.commit()
+            g = self.bot.get_guild(guild_id)
+            if g and channel_id and msg_id:
+                ch = g.get_channel(channel_id)
+                try:
+                    if ch:
+                        m = await ch.fetch_message(msg_id)
+                        await m.delete()
+                except Exception:
+                    pass
+            return web.json_response({"success": True, "deleted": 1}, status=200)
+        except Exception:
+            logger.exception("IPC goals delete failed (v2)")
+            return web.json_response({"success": False, "code": "delete_failed"}, status=500)
+
+    async def _handle_goals_activate2(self, request: web.Request) -> web.Response:
+        if not self._auth(request):
+            return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+        data = await self._json(request)
+        try:
+            guild_id = int(data.get("guild_id"))
+            goal_id = int(data.get("goal_id"))
+            active = bool(data.get("active", True))
+        except Exception:
+            return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+        try:
+            async with self.bot.pool.acquire() as conn:
+                async with conn.cursor() as cur:
+                    if active:
+                        await cur.execute("UPDATE community_goals SET active=FALSE WHERE guild_id=%s", (guild_id,))
+                    await cur.execute("UPDATE community_goals SET active=%s WHERE id=%s AND guild_id=%s", (True if active else False, goal_id, guild_id))
+                    await conn.commit()
+            return web.json_response({"success": True, "active": bool(active)}, status=200)
+        except Exception:
+            logger.exception("IPC goals activate failed (v2)")
+            return web.json_response({"success": False, "code": "activate_failed"}, status=500)
 
     # =============================
     #            Notifier
