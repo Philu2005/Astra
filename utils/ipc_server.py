@@ -470,18 +470,18 @@ class BotIPC:
             web.post("/ipc/profile/avatar", self._handle_profile_avatar),
             web.post("/ipc/profile/banner", self._handle_profile_banner),
             # Giveaways (IPC)
-            web.post("/ipc/giveaways/create", self._handle_gw_create),
-            web.post("/ipc/giveaways/end", self._handle_gw_end),
-            web.post("/ipc/giveaways/cancel", self._handle_gw_cancel),
-            web.post("/ipc/giveaways/reroll", self._handle_gw_reroll),
-            web.post("/ipc/giveaways/list", self._handle_gw_list),
+            web.post("/ipc/giveaways/create", self._handle_gw_create2),
+            web.post("/ipc/giveaways/end", self._handle_gw_end2),
+            web.post("/ipc/giveaways/cancel", self._handle_gw_cancel2),
+            web.post("/ipc/giveaways/reroll", self._handle_gw_reroll2),
+            web.post("/ipc/giveaways/list", self._handle_gw_list2),
             # Backups (IPC)
-            web.post("/ipc/backups/create", self._handle_backup_create),
-            web.post("/ipc/backups/list", self._handle_backup_list),
-            web.post("/ipc/backups/detail", self._handle_backup_detail),
-            web.post("/ipc/backups/delete", self._handle_backup_delete),
-            web.post("/ipc/backups/restore", self._handle_backup_restore),
-            web.post("/ipc/backups/status", self._handle_backup_status),
+            web.post("/ipc/backups/create", self._handle_backup_create2),
+            web.post("/ipc/backups/list", self._handle_backup_list2),
+            web.post("/ipc/backups/detail", self._handle_backup_detail2),
+            web.post("/ipc/backups/delete", self._handle_backup_delete2),
+            web.post("/ipc/backups/restore", self._handle_backup_restore2),
+            web.post("/ipc/backups/status", self._handle_backup_status2),
             # Notifier (YouTube/Twitch)
             web.post("/ipc/notifier/subscribe", self._handle_notifier_subscribe),
             web.post("/ipc/notifier/unsubscribe", self._handle_notifier_unsubscribe),
@@ -609,6 +609,330 @@ class BotIPC:
         except Exception:
             logger.exception("IPC channels handler error")
             return web.json_response({"success": False, "code": "channels_failed"}, status=500)
+
+    # ------ Giveaways: class-level handlers (v2) ------
+
+    async def _handle_gw_create2(self, request: web.Request) -> web.Response:
+        if not self._auth(request):
+            return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+        data = await self._json(request)
+        try:
+            guild_id = int(data.get("guild_id"))
+            channel_id = int(data.get("channel_id"))
+            prize = (data.get("prize") or "").strip()
+            winners = int(data.get("winners") or 1)
+            duration_seconds = int(data.get("duration_seconds") or 0)
+            ends_at_ts = int(data.get("ends_at") or 0)
+            role_name = (data.get("role_name") or None)
+            level_req = data.get("level")
+            level_req = int(level_req) if level_req is not None else None
+            messages_required = data.get("messages_required")
+            messages_required = int(messages_required) if messages_required is not None else None
+            if not guild_id or not channel_id or not prize:
+                return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+
+            from cogs.giveaway import GiveawayButton, gwtimes
+
+            g = self.bot.get_guild(guild_id)
+            if g is None:
+                return web.json_response({"success": False, "code": "guild_not_found"}, status=404)
+            ch = g.get_channel(channel_id)
+            if ch is None:
+                return web.json_response({"success": False, "code": "channel_not_found"}, status=404)
+
+            from datetime import datetime, timedelta, timezone
+            now = datetime.now(timezone.utc)
+            if ends_at_ts > 0:
+                end_dt = datetime.fromtimestamp(ends_at_ts, tz=timezone.utc)
+            elif duration_seconds > 0:
+                end_dt = now + timedelta(seconds=duration_seconds)
+            else:
+                return web.json_response({"success": False, "code": "invalid_time"}, status=400)
+
+            embed = discord.Embed(title="🎉 Gewinnspiel", description=f"Preis: **{prize}**")
+            embed.add_field(name="Gewinner", value=str(winners))
+            embed.add_field(name="Endet", value=discord.utils.format_dt(end_dt, style='R'))
+            view = GiveawayButton(self.bot)
+            msg = await ch.send("🎉 **Neues Gewinnspiel** 🎉", embed=embed, view=view)
+
+            async with self.bot.pool.acquire() as conn:
+                async with conn.cursor() as cur:
+                    await cur.execute(
+                        "INSERT INTO giveaway_active (guildID, creatorID, channelID, entrys, messageID, prize, winners, time, role, level, messages_required, ended, role_name) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,0,%s)",
+                        (
+                            g.id,
+                            getattr(self.bot.user, "id", 0),
+                            ch.id,
+                            0,
+                            msg.id,
+                            prize,
+                            winners,
+                            int(end_dt.timestamp()),
+                            None,
+                            level_req,
+                            messages_required,
+                            role_name,
+                        ),
+                    )
+
+            self.bot.loop.create_task(gwtimes(self.bot, end_dt, msg.id))
+
+            return web.json_response({"success": True, "message_id": str(msg.id), "channel_id": str(ch.id), "ends_at": int(end_dt.timestamp())}, status=200)
+        except Exception:
+            logger.exception("IPC giveaway create failed")
+            return web.json_response({"success": False, "code": "create_failed"}, status=500)
+
+    async def _handle_gw_end2(self, request: web.Request) -> web.Response:
+        if not self._auth(request):
+            return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+        data = await self._json(request)
+        try:
+            guild_id = int(data.get("guild_id"))
+            message_id = int(data.get("message_id"))
+            g = self.bot.get_guild(guild_id)
+            if g is None:
+                return web.json_response({"success": False, "code": "guild_not_found"}, status=404)
+            async with self.bot.pool.acquire() as conn:
+                async with conn.cursor() as cur:
+                    await cur.execute("UPDATE giveaway_active SET ended=1 WHERE messageID=%s AND guildID=%s", (message_id, guild_id))
+            for ch in g.text_channels:
+                try:
+                    msg = await ch.fetch_message(message_id)
+                    if msg:
+                        try:
+                            await msg.edit(content="`❌` Giveaway Ended `❌`", view=None)
+                        except Exception:
+                            pass
+                        break
+                except Exception:
+                    continue
+            return web.json_response({"success": True}, status=200)
+        except Exception:
+            logger.exception("IPC giveaway end failed")
+            return web.json_response({"success": False, "code": "end_failed"}, status=500)
+
+    async def _handle_gw_cancel2(self, request: web.Request) -> web.Response:
+        if not self._auth(request):
+            return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+        data = await self._json(request)
+        try:
+            guild_id = int(data.get("guild_id"))
+            message_id = int(data.get("message_id"))
+            async with self.bot.pool.acquire() as conn:
+                async with conn.cursor() as cur:
+                    await cur.execute("UPDATE giveaway_active SET ended=1 WHERE messageID=%s AND guildID=%s", (message_id, guild_id))
+                    await cur.execute("DELETE FROM giveaway_entrys WHERE messageID=%s", (message_id,))
+            return web.json_response({"success": True}, status=200)
+        except Exception:
+            logger.exception("IPC giveaway cancel failed")
+            return web.json_response({"success": False, "code": "cancel_failed"}, status=500)
+
+    async def _handle_gw_reroll2(self, request: web.Request) -> web.Response:
+        if not self._auth(request):
+            return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+        data = await self._json(request)
+        try:
+            guild_id = int(data.get("guild_id"))
+            message_id = int(data.get("message_id"))
+            async with self.bot.pool.acquire() as conn:
+                async with conn.cursor() as cur:
+                    await cur.execute("SELECT winners, channelID FROM giveaway_active WHERE messageID=%s AND guildID=%s", (message_id, guild_id))
+                    row = await cur.fetchone()
+                    if not row:
+                        return web.json_response({"success": False, "code": "not_found"}, status=404)
+                    winners, channel_id = int(row[0]), int(row[1])
+                    await cur.execute("SELECT userID FROM giveaway_entrys WHERE messageID=%s", (message_id,))
+                    users = [int(r[0]) for r in await cur.fetchall()]
+            import random
+            if not users:
+                return web.json_response({"success": False, "code": "no_entries"}, status=400)
+            chosen = random.sample(users, k=min(winners, len(users)))
+            g = self.bot.get_guild(guild_id)
+            ch = g.get_channel(channel_id) if g else None
+            try:
+                if ch:
+                    mentions = " ".join(f"<@{uid}>" for uid in chosen)
+                    await ch.send(f"🎉 Neue Gewinner (Reroll): {mentions}")
+            except Exception:
+                pass
+            return web.json_response({"success": True, "winners": [str(u) for u in chosen]}, status=200)
+        except Exception:
+            logger.exception("IPC giveaway reroll failed")
+            return web.json_response({"success": False, "code": "reroll_failed"}, status=500)
+
+    async def _handle_gw_list2(self, request: web.Request) -> web.Response:
+        if not self._auth(request):
+            return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+        data = await self._json(request)
+        try:
+            guild_id = int(data.get("guild_id"))
+            include_ended = bool(data.get("include_ended", False))
+            async with self.bot.pool.acquire() as conn:
+                async with conn.cursor() as cur:
+                    if include_ended:
+                        await cur.execute("SELECT guildID, channelID, messageID, prize, winners, time, ended FROM giveaway_active WHERE guildID=%s ORDER BY time DESC", (guild_id,))
+                    else:
+                        await cur.execute("SELECT guildID, channelID, messageID, prize, winners, time, ended FROM giveaway_active WHERE guildID=%s AND ended=0 ORDER BY time ASC", (guild_id,))
+                    rows = await cur.fetchall()
+            data_out = [
+                {
+                    "guild_id": str(r[0]),
+                    "channel_id": str(r[1]),
+                    "message_id": str(r[2]),
+                    "prize": r[3],
+                    "winners": int(r[4]),
+                    "ends_at": int(r[5]),
+                    "ended": bool(int(r[6])),
+                } for r in rows
+            ]
+            return web.json_response({"success": True, "giveaways": data_out}, status=200)
+        except Exception:
+            logger.exception("IPC giveaway list failed")
+            return web.json_response({"success": False, "code": "list_failed"}, status=500)
+
+    # ------ Backups: class-level handlers (v2) ------
+
+    async def _handle_backup_create2(self, request: web.Request) -> web.Response:
+        if not self._auth(request):
+            return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+        data = await self._json(request)
+        try:
+            guild_id = int(data.get("guild_id"))
+            g = self.bot.get_guild(guild_id)
+            if g is None:
+                return web.json_response({"success": False, "code": "guild_not_found"}, status=404)
+            cog = self.bot.get_cog("BackupCog")
+            if cog is None:
+                return web.json_response({"success": False, "code": "cog_unavailable"}, status=503)
+            payload = await cog._snapshot_guild(g)
+            code = await cog._store_backup(guild_id, payload)
+            return web.json_response({"success": True, "code": code}, status=200)
+        except Exception:
+            logger.exception("IPC backup create failed")
+            return web.json_response({"success": False, "code": "create_failed"}, status=500)
+
+    async def _handle_backup_list2(self, request: web.Request) -> web.Response:
+        if not self._auth(request):
+            return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+        data = await self._json(request)
+        try:
+            guild_id = int(data.get("guild_id"))
+            async with self.bot.pool.acquire() as conn, conn.cursor() as cur:
+                await cur.execute(
+                    "SELECT code, created_at, includes, version, size_bytes FROM backups WHERE guild_id=%s ORDER BY created_at DESC",
+                    (guild_id,),
+                )
+                rows = await cur.fetchall()
+            out = [
+                {
+                    "code": r[0],
+                    "created_at": int(getattr(r[1], "timestamp", lambda: 0)()),
+                    "includes": r[2],
+                    "version": int(r[3]),
+                    "size_bytes": int(r[4]),
+                }
+                for r in rows
+            ]
+            return web.json_response({"success": True, "backups": out}, status=200)
+        except Exception:
+            logger.exception("IPC backup list failed")
+            return web.json_response({"success": False, "code": "list_failed"}, status=500)
+
+    async def _handle_backup_detail2(self, request: web.Request) -> web.Response:
+        if not self._auth(request):
+            return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+        data = await self._json(request)
+        try:
+            guild_id = int(data.get("guild_id"))
+            code = (data.get("code") or "").strip()
+            async with self.bot.pool.acquire() as conn, conn.cursor() as cur:
+                await cur.execute(
+                    "SELECT code, guild_id, created_at, includes, version, size_bytes FROM backups WHERE code=%s",
+                    (code,),
+                )
+                row = await cur.fetchone()
+            if not row or int(row[1]) != guild_id:
+                return web.json_response({"success": False, "code": "not_found"}, status=404)
+            return web.json_response({
+                "success": True,
+                "data": {
+                    "code": row[0],
+                    "guild_id": str(row[1]),
+                    "created_at": int(getattr(row[2], "timestamp", lambda: 0)()),
+                    "includes": row[3],
+                    "version": int(row[4]),
+                    "size_bytes": int(row[5]),
+                }
+            }, status=200)
+        except Exception:
+            logger.exception("IPC backup detail failed")
+            return web.json_response({"success": False, "code": "detail_failed"}, status=500)
+
+    async def _handle_backup_delete2(self, request: web.Request) -> web.Response:
+        if not self._auth(request):
+            return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+        data = await self._json(request)
+        try:
+            guild_id = int(data.get("guild_id"))
+            code = (data.get("code") or "").strip()
+            async with self.bot.pool.acquire() as conn, conn.cursor() as cur:
+                await cur.execute("SELECT guild_id FROM backups WHERE code=%s", (code,))
+                row = await cur.fetchone()
+                if not row or int(row[0]) != guild_id:
+                    return web.json_response({"success": False, "code": "not_found"}, status=404)
+                await cur.execute("DELETE FROM backups WHERE code=%s", (code,))
+            return web.json_response({"success": True}, status=200)
+        except Exception:
+            logger.exception("IPC backup delete failed")
+            return web.json_response({"success": False, "code": "delete_failed"}, status=500)
+
+    async def _handle_backup_restore2(self, request: web.Request) -> web.Response:
+        if not self._auth(request):
+            return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+        data = await self._json(request)
+        try:
+            guild_id = int(data.get("guild_id"))
+            code = (data.get("code") or "").strip()
+            g = self.bot.get_guild(guild_id)
+            if g is None:
+                return web.json_response({"success": False, "code": "guild_not_found"}, status=404)
+            cog = self.bot.get_cog("BackupCog")
+            if cog is None:
+                return web.json_response({"success": False, "code": "cog_unavailable"}, status=503)
+            await cog._fetch_backup(code)
+            job_id = await cog._queue_job(guild_id, "restore", code)
+            job_row = await cog._fetch_job(job_id)
+            asyncio.create_task(cog._run_job(job_row))
+            return web.json_response({"success": True, "job_id": int(job_id)}, status=200)
+        except Exception:
+            logger.exception("IPC backup restore failed")
+            return web.json_response({"success": False, "code": "restore_failed"}, status=500)
+
+    async def _handle_backup_status2(self, request: web.Request) -> web.Response:
+        if not self._auth(request):
+            return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+        data = await self._json(request)
+        try:
+            guild_id = int(data.get("guild_id"))
+            cog = self.bot.get_cog("BackupCog")
+            if cog is None:
+                return web.json_response({"success": False, "code": "cog_unavailable"}, status=503)
+            job = await cog._fetch_last_job_for_guild(guild_id)
+            if not job:
+                return web.json_response({"success": True, "job": None}, status=200)
+            out = {
+                "job_id": int(job.get("job_id")),
+                "type": job.get("type"),
+                "status": job.get("status"),
+                "step": int(job.get("step") or 0),
+                "total_steps": int(job.get("total_steps") or 0),
+                "last_error": job.get("last_error"),
+                "created_at": int(getattr(job.get("created_at"), "timestamp", lambda: 0)()),
+            }
+            return web.json_response({"success": True, "job": out}, status=200)
+        except Exception:
+            logger.exception("IPC backup status failed")
+            return web.json_response({"success": False, "code": "status_failed"}, status=500)
 
         # =============================
         #          Giveaways
