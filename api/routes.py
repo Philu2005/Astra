@@ -5712,6 +5712,53 @@ def post_notifier_enable(guild_id: int, platform: str):
     return jsonify(data), status_code
 
 
+@api_bp.route("/notifier/<int:guild_id>/platform/<string:platform>/enabled", methods=["GET"]) 
+@require_service_auth
+def get_notifier_enabled(guild_id: int, platform: str):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+    _, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+    platform = platform.lower()
+    if platform not in {"youtube", "twitch"}:
+        return jsonify(success=False, error="Invalid platform"), 400
+    try:
+        status_code, data = _ipc_request(
+            "/ipc/notifier/enabled_get",
+            {"guild_id": guild_id, "platform": platform},
+        )
+    except Exception:
+        logger.exception("IPC notifier enabled_get failed for guild %s", guild_id)
+        return jsonify(success=False, error="IPC unavailable"), 503
+    return jsonify(data), status_code
+
+
+@api_bp.route("/notifier/<int:guild_id>/platform/<string:platform>/resolve", methods=["GET"]) 
+@require_service_auth
+def get_notifier_resolve(guild_id: int, platform: str):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+    _, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+    platform = platform.lower()
+    if platform not in {"youtube", "twitch"}:
+        return jsonify(success=False, error="Invalid platform"), 400
+    content_id = (request.args.get("content_id") or "").strip()
+    if not content_id:
+        return jsonify(success=False, error="content_id required"), 400
+    try:
+        status_code, data = _ipc_request(
+            "/ipc/notifier/resolve",
+            {"guild_id": guild_id, "platform": platform, "content_id": content_id},
+        )
+    except Exception:
+        logger.exception("IPC notifier resolve failed for guild %s", guild_id)
+        return jsonify(success=False, error="IPC unavailable"), 503
+    return jsonify(data), status_code
+
+
 # =============================
 #        Temporary Voice
 # =============================

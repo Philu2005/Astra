@@ -164,6 +164,8 @@ class Notifier(commands.Cog):
         self._webhook_cache: Dict[Tuple[int, int], discord.Webhook] = {}
         self._twitch_token: Optional[str] = None
         self._twitch_token_expire: Optional[datetime] = None
+        # Einfacher In-Memory-Cache für Namensauflösungen (platform, content_id) -> (name, expires_at)
+        self._name_cache: Dict[Tuple[str, str], Tuple[str, datetime]] = {}
 
     async def cog_load(self):
         self.http = aiohttp.ClientSession()
@@ -312,6 +314,57 @@ class Notifier(commands.Cog):
             data = await resp.json()
         items = data.get("items", [])
         return items[0]["id"]["channelId"] if items else None
+
+    async def _get_youtube_channel_title(self, channel_id_or_handle: str) -> Optional[str]:
+        # Wenn Handle/URL übergeben wurde, zunächst auf Kanal-ID normalisieren
+        cid = channel_id_or_handle
+        if not (cid.startswith("UC") and len(cid) >= 16):
+            try:
+                real = await self._resolve_youtube_channel_id(cid)
+                cid = real or cid
+            except Exception:
+                pass
+        if not YOUTUBE_API_KEY:
+            return None
+        try:
+            params = {"part": "snippet", "id": cid, "key": YOUTUBE_API_KEY, "maxResults": 1}
+            async with self.http.get(YOUTUBE_CHANNELS_URL, params=params) as resp:
+                data = await resp.json()
+            items = data.get("items", [])
+            if not items:
+                return None
+            snip = items[0].get("snippet", {})
+            return snip.get("title") or None
+        except Exception:
+            return None
+
+    async def resolve_channel_name(self, platform: str, content_id: str) -> str:
+        """Ermittelt den Anzeigenamen eines Abos. Fallback: content_id."""
+        platform = (platform or "").lower()
+        key = (platform, content_id.strip())
+        now = datetime.now(timezone.utc)
+        # Cache-Hit prüfen
+        cached = self._name_cache.get(key)
+        if cached:
+            name, exp = cached
+            if now < exp:
+                return name
+            # abgelaufen -> entfernen
+            try:
+                del self._name_cache[key]
+            except Exception:
+                pass
+        name: Optional[str] = None
+        if platform == "youtube":
+            name = await self._get_youtube_channel_title(content_id)
+        elif platform == "twitch":
+            # Reuse bestehender Integration: wir kennen keinen dedizierten "users"-Abruf -> login als Name
+            name = content_id
+        # Fallback
+        out = name or content_id
+        # 6 Stunden cachen, um unnötige API-Calls zu vermeiden
+        self._name_cache[key] = (out, now + timedelta(hours=6))
+        return out
 
     async def _get_youtube_video_details(self, video_id: str) -> Dict[str, str]:
         if not YOUTUBE_API_KEY:

@@ -489,6 +489,8 @@ class BotIPC:
             web.post("/ipc/notifier/unsubscribe", self._handle_notifier_unsubscribe),
             web.post("/ipc/notifier/list", self._handle_notifier_list),
             web.post("/ipc/notifier/enable", self._handle_notifier_enable),
+            web.post("/ipc/notifier/enabled_get", self._handle_notifier_enabled_get),
+            web.post("/ipc/notifier/resolve", self._handle_notifier_resolve),
             # Temporary Voice (JoinHub / Tempchannels)
             web.post("/ipc/tempvoice/get", self._handle_tempvoice_get2),
             web.post("/ipc/tempvoice/set", self._handle_tempvoice_set2),
@@ -1240,6 +1242,43 @@ class BotIPC:
         except Exception:
             logger.exception("IPC notifier enable failed")
             return web.json_response({"success": False, "code": "enable_failed"}, status=500)
+
+    async def _handle_notifier_enabled_get(self, request: web.Request) -> web.Response:
+        if not self._auth(request):
+            return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+        data = await self._json(request)
+        try:
+            guild_id = int(data.get("guild_id"))
+            platform = str(data.get("platform") or "").lower()
+            if platform not in {"youtube", "twitch"}:
+                return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+            cog = self.bot.get_cog("Notifier")
+            if cog is None:
+                return web.json_response({"success": False, "code": "cog_unavailable"}, status=503)
+            enabled = await cog.is_enabled(guild_id, platform)
+            return web.json_response({"success": True, "enabled": bool(enabled)}, status=200)
+        except Exception:
+            logger.exception("IPC notifier enabled_get failed")
+            return web.json_response({"success": False, "code": "enabled_get_failed"}, status=500)
+
+    async def _handle_notifier_resolve(self, request: web.Request) -> web.Response:
+        if not self._auth(request):
+            return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+        data = await self._json(request)
+        try:
+            guild_id = int(data.get("guild_id"))  # aktuell ungenutzt, behalten für spätere policy/pricing
+            platform = str(data.get("platform") or "").lower()
+            content_id = (data.get("content_id") or "").strip()
+            if platform not in {"youtube", "twitch"} or not content_id:
+                return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+            cog = self.bot.get_cog("Notifier")
+            if cog is None:
+                return web.json_response({"success": False, "code": "cog_unavailable"}, status=503)
+            name = await cog.resolve_channel_name(platform, content_id)
+            return web.json_response({"success": True, "name": name}, status=200)
+        except Exception:
+            logger.exception("IPC notifier resolve failed")
+            return web.json_response({"success": False, "code": "resolve_failed"}, status=500)
 
     # =============================
     #         Tags (v2)
