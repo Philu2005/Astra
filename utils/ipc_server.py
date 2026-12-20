@@ -488,9 +488,9 @@ class BotIPC:
             web.post("/ipc/notifier/list", self._handle_notifier_list),
             web.post("/ipc/notifier/enable", self._handle_notifier_enable),
             # Temporary Voice (JoinHub / Tempchannels)
-            web.post("/ipc/tempvoice/get", self._handle_tempvoice_get),
-            web.post("/ipc/tempvoice/set", self._handle_tempvoice_set),
-            web.post("/ipc/tempvoice/disable", self._handle_tempvoice_disable),
+            web.post("/ipc/tempvoice/get", self._handle_tempvoice_get2),
+            web.post("/ipc/tempvoice/set", self._handle_tempvoice_set2),
+            web.post("/ipc/tempvoice/disable", self._handle_tempvoice_disable2),
             # AutoReact
             web.post("/ipc/autoreact/list", self._handle_autoreact_list),
             web.post("/ipc/autoreact/set", self._handle_autoreact_set),
@@ -609,6 +609,204 @@ class BotIPC:
         except Exception:
             logger.exception("IPC channels handler error")
             return web.json_response({"success": False, "code": "channels_failed"}, status=500)
+
+    # =============================
+    #        Temporary Voice v2
+    # =============================
+
+    async def _tv_resolve_visibility2(self, joinhub: discord.VoiceChannel | None) -> str | None:
+        if not joinhub:
+            return None
+        try:
+            ovw = joinhub.overwrites
+            everyone = joinhub.guild.default_role
+            o = ovw.get(everyone)
+            if o is None:
+                return None
+            if bool(o.view_channel) and bool(o.connect):
+                return "jeder"
+            if o.view_channel is False and o.connect is False:
+                for role, rov in ovw.items():
+                    if isinstance(role, discord.Role) and role != everyone:
+                        if bool(rov.view_channel) and bool(rov.connect):
+                            return "rolle"
+                return "privat"
+            return None
+        except Exception:
+            return None
+
+    async def _handle_tempvoice_get2(self, request: web.Request) -> web.Response:
+        if not self._auth(request):
+            return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+        data = await self._json(request)
+        try:
+            guild_id = int(data.get("guild_id"))
+        except Exception:
+            return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+        try:
+            g = self.bot.get_guild(guild_id)
+            if g is None:
+                return web.json_response({"success": False, "code": "guild_not_found"}, status=404)
+            joinhub_id = None
+            async with self.bot.pool.acquire() as conn:
+                async with conn.cursor() as cur:
+                    await cur.execute("SELECT channel_id FROM tempchannels WHERE guild_id=%s", (guild_id,))
+                    row = await cur.fetchone()
+                    if row:
+                        joinhub_id = int(row[0])
+            joinhub = g.get_channel(joinhub_id) if joinhub_id else None
+            category_id = joinhub.category_id if isinstance(joinhub, discord.VoiceChannel) and joinhub.category_id else None
+            visibility = await self._tv_resolve_visibility2(joinhub) if isinstance(joinhub, discord.VoiceChannel) else None
+            return web.json_response({
+                "success": True,
+                "data": {
+                    "enabled": bool(joinhub_id and joinhub),
+                    "hub_channel_id": str(joinhub.id) if isinstance(joinhub, discord.VoiceChannel) else None,
+                    "category_id": str(category_id) if category_id else None,
+                    "visibility": visibility,
+                }
+            }, status=200)
+        except Exception:
+            logger.exception("IPC tempvoice get failed (v2)")
+            return web.json_response({"success": False, "code": "get_failed"}, status=500)
+
+    async def _handle_tempvoice_set2(self, request: web.Request) -> web.Response:
+        if not self._auth(request):
+            return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+        data = await self._json(request)
+        try:
+            guild_id = int(data.get("guild_id"))
+            visibility = (data.get("visibility") or "").strip().lower()
+            role_id = data.get("role_id")
+            role_id = int(role_id) if role_id is not None else None
+        except Exception:
+            return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+        if visibility not in ("jeder", "rolle", "privat"):
+            return web.json_response({"success": False, "code": "invalid_visibility"}, status=400)
+        try:
+            g = self.bot.get_guild(guild_id)
+            if g is None:
+                return web.json_response({"success": False, "code": "guild_not_found"}, status=404)
+            if visibility == "jeder":
+                ovw = {
+                    g.default_role: discord.PermissionOverwrite(view_channel=True, connect=True, speak=True, use_voice_activation=True),
+                    g.me: discord.PermissionOverwrite(view_channel=True, connect=True, speak=True, use_voice_activation=True, manage_channels=True),
+                }
+            elif visibility == "privat":
+                ovw = {
+                    g.default_role: discord.PermissionOverwrite(view_channel=False, connect=False, use_voice_activation=True),
+                    g.me: discord.PermissionOverwrite(view_channel=True, connect=True, speak=True, use_voice_activation=True, manage_channels=True),
+                }
+            else:
+                if role_id is None:
+                    return web.json_response({"success": False, "code": "role_required"}, status=400)
+                base_role = g.get_role(role_id)
+                if base_role is None:
+                    return web.json_response({"success": False, "code": "role_not_found"}, status=404)
+                ovw = {
+                    g.default_role: discord.PermissionOverwrite(view_channel=False, connect=False),
+                    g.me: discord.PermissionOverwrite(view_channel=True, connect=True, manage_channels=True),
+                }
+                for r in g.roles:
+                    try:
+                        if r.position >= base_role.position:
+                            ovw[r] = discord.PermissionOverwrite(view_channel=True, connect=True, speak=True)
+                    except Exception:
+                        continue
+                for key, current in list(ovw.items()):
+                    ovw[key] = discord.PermissionOverwrite(
+                        view_channel=current.view_channel,
+                        connect=current.connect,
+                        speak=current.speak,
+                        use_voice_activation=True
+                    )
+
+            async with self.bot.pool.acquire() as conn:
+                async with conn.cursor() as cur:
+                    await cur.execute("SELECT channel_id FROM tempchannels WHERE guild_id=%s", (guild_id,))
+                    row = await cur.fetchone()
+                    async def create_setup():
+                        category = await g.create_category("Private Sprachkanäle", overwrites=ovw, reason="Voicesetup")
+                        joinhub = await g.create_voice_channel("Join to create", category=category, overwrites=ovw, reason="Voicesetup")
+                        interface = await g.create_text_channel("interface", category=category, overwrites=ovw, reason="Voicesetup")
+                        try:
+                            from cogs.tempchannel import TempChannelView
+                            embed = discord.Embed(title="Interface", description="> Stelle deinen Tempchannel mit den Buttons unten ein.", colour=discord.Colour.blue())
+                            if g.icon:
+                                embed.set_footer(icon_url=g.icon.url, text="Du kannst deinen Tempchannel mit den Buttons einstellen.")
+                            await interface.send(embed=embed, view=TempChannelView())
+                        except Exception:
+                            pass
+                        return category, joinhub
+                    if row is None:
+                        category, joinhub = await create_setup()
+                        await cur.execute("INSERT INTO tempchannels (guild_id, channel_id) VALUES (%s,%s)", (guild_id, joinhub.id))
+                        await conn.commit()
+                        return web.json_response({"success": True, "created": True, "hub_channel_id": str(joinhub.id), "category_id": str(category.id)}, status=200)
+                    joinhub_id = int(row[0])
+                    joinhub = g.get_channel(joinhub_id)
+                    category = joinhub.category if isinstance(joinhub, discord.VoiceChannel) else None
+                    if not joinhub or not category:
+                        category, joinhub = await create_setup()
+                        await cur.execute("UPDATE tempchannels SET channel_id=%s WHERE guild_id=%s", (joinhub.id, guild_id))
+                        await conn.commit()
+                        return web.json_response({"success": True, "created": True, "hub_channel_id": str(joinhub.id), "category_id": str(category.id)}, status=200)
+                    try:
+                        await category.edit(overwrites=ovw, reason="Voicesetup Update")
+                    except Exception:
+                        pass
+                    try:
+                        await joinhub.edit(overwrites=ovw, reason="Voicesetup Update")
+                    except Exception:
+                        pass
+                    return web.json_response({"success": True, "created": False, "hub_channel_id": str(joinhub.id), "category_id": str(category.id)}, status=200)
+        except Exception:
+            logger.exception("IPC tempvoice set failed (v2)")
+            return web.json_response({"success": False, "code": "set_failed"}, status=500)
+
+    async def _handle_tempvoice_disable2(self, request: web.Request) -> web.Response:
+        if not self._auth(request):
+            return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+        data = await self._json(request)
+        try:
+            guild_id = int(data.get("guild_id"))
+        except Exception:
+            return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+        try:
+            g = self.bot.get_guild(guild_id)
+            if g is None:
+                return web.json_response({"success": False, "code": "guild_not_found"}, status=404)
+            async with self.bot.pool.acquire() as conn:
+                async with conn.cursor() as cur:
+                    await cur.execute("SELECT channel_id FROM tempchannels WHERE guild_id=%s", (guild_id,))
+                    row = await cur.fetchone()
+                    if not row:
+                        return web.json_response({"success": True, "disabled": False}, status=200)
+                    joinhub_id = int(row[0])
+                    joinhub = g.get_channel(joinhub_id)
+                    category = joinhub.category if isinstance(joinhub, discord.VoiceChannel) else None
+                    try:
+                        if joinhub:
+                            await joinhub.delete(reason="Voicesetup entfernt")
+                    except Exception:
+                        pass
+                    try:
+                        if category:
+                            for ch in list(category.channels):
+                                try:
+                                    await ch.delete(reason="Voicesetup entfernt")
+                                except Exception:
+                                    pass
+                            await category.delete(reason="Voicesetup entfernt")
+                    except Exception:
+                        pass
+                    await cur.execute("DELETE FROM tempchannels WHERE guild_id=%s", (guild_id,))
+                    await cur.execute("DELETE FROM usertempchannels WHERE guildID=%s", (guild_id,))
+                    await conn.commit()
+            return web.json_response({"success": True, "disabled": True}, status=200)
+        except Exception:
+            logger.exception("IPC tempvoice disable failed (v2)")
+            return web.json_response({"success": False, "code": "disable_failed"}, status=500)
 
     # =============================
     #            Notifier
