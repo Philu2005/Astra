@@ -492,9 +492,9 @@ class BotIPC:
             web.post("/ipc/tempvoice/set", self._handle_tempvoice_set2),
             web.post("/ipc/tempvoice/disable", self._handle_tempvoice_disable2),
             # AutoReact
-            web.post("/ipc/autoreact/list", self._handle_autoreact_list),
-            web.post("/ipc/autoreact/set", self._handle_autoreact_set),
-            web.post("/ipc/autoreact/delete", self._handle_autoreact_delete),
+            web.post("/ipc/autoreact/list", self._handle_autoreact_list2),
+            web.post("/ipc/autoreact/set", self._handle_autoreact_set2),
+            web.post("/ipc/autoreact/delete", self._handle_autoreact_delete2),
             # Community Goals
             web.post("/ipc/goals/list", self._handle_goals_list),
             web.post("/ipc/goals/status", self._handle_goals_status),
@@ -807,6 +807,76 @@ class BotIPC:
         except Exception:
             logger.exception("IPC tempvoice disable failed (v2)")
             return web.json_response({"success": False, "code": "disable_failed"}, status=500)
+
+    # =============================
+    #           AutoReact v2
+    # =============================
+
+    async def _handle_autoreact_list2(self, request: web.Request) -> web.Response:
+        if not self._auth(request):
+            return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+        data = await self._json(request)
+        try:
+            guild_id = int(data.get("guild_id"))
+        except Exception:
+            return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+        try:
+            async with self.bot.pool.acquire() as conn:
+                async with conn.cursor() as cur:
+                    await cur.execute("SELECT channelID, emoji FROM autoreact WHERE guildID=%s", (guild_id,))
+                    rows = await cur.fetchall() or []
+            items = [{"channel_id": str(r[0]), "emoji": r[1]} for r in rows]
+            return web.json_response({"success": True, "rules": items}, status=200)
+        except Exception:
+            logger.exception("IPC autoreact list failed (v2)")
+            return web.json_response({"success": False, "code": "list_failed"}, status=500)
+
+    async def _handle_autoreact_set2(self, request: web.Request) -> web.Response:
+        if not self._auth(request):
+            return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+        data = await self._json(request)
+        try:
+            guild_id = int(data.get("guild_id"))
+            channel_id = int(data.get("channel_id"))
+            emoji = (data.get("emoji") or "").strip()
+        except Exception:
+            return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+        if not emoji:
+            return web.json_response({"success": False, "code": "invalid_emoji"}, status=400)
+        try:
+            g = self.bot.get_guild(guild_id)
+            if g is None:
+                return web.json_response({"success": False, "code": "guild_not_found"}, status=404)
+            ch = g.get_channel(channel_id)
+            if ch is None:
+                return web.json_response({"success": False, "code": "channel_not_found"}, status=404)
+            async with self.bot.pool.acquire() as conn:
+                async with conn.cursor() as cur:
+                    await cur.execute("DELETE FROM autoreact WHERE guildID=%s AND channelID=%s", (guild_id, channel_id))
+                    await cur.execute("INSERT INTO autoreact (guildID, channelID, emoji) VALUES (%s,%s,%s)", (guild_id, channel_id, emoji))
+            return web.json_response({"success": True}, status=200)
+        except Exception:
+            logger.exception("IPC autoreact set failed (v2)")
+            return web.json_response({"success": False, "code": "set_failed"}, status=500)
+
+    async def _handle_autoreact_delete2(self, request: web.Request) -> web.Response:
+        if not self._auth(request):
+            return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+        data = await self._json(request)
+        try:
+            guild_id = int(data.get("guild_id"))
+            channel_id = int(data.get("channel_id"))
+        except Exception:
+            return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+        try:
+            async with self.bot.pool.acquire() as conn:
+                async with conn.cursor() as cur:
+                    await cur.execute("DELETE FROM autoreact WHERE guildID=%s AND channelID=%s", (guild_id, channel_id))
+                    deleted = cur.rowcount or 0
+            return web.json_response({"success": True, "deleted": int(deleted)}, status=200)
+        except Exception:
+            logger.exception("IPC autoreact delete failed (v2)")
+            return web.json_response({"success": False, "code": "delete_failed"}, status=500)
 
     # =============================
     #            Notifier
