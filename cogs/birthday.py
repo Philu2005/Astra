@@ -393,14 +393,11 @@ class Geburtstag(app_commands.Group):
         # Upsert (Alias-Technik, kein VALUES() im UPDATE) + selektive Updates
         async with self.bot.pool.acquire() as conn:
             async with conn.cursor() as cur:
+                # Sicheres Upsert: lege Zeile an, wenn sie fehlt; bei Duplikat keine Felder überschreiben
                 await cur.execute(
                     "INSERT INTO birthday_settings (guild_id, channel_id, message_template, send_hour, send_minute, tz_name, use_embed, enabled) "
-                    "VALUES (%s, %s, %s, %s, %s, %s, %s, 1) AS new "
-                    "ON DUPLICATE KEY UPDATE "
-                    "channel_id=COALESCE(new.channel_id, channel_id), "
-                    "message_template=IF(new.message_template='', message_template, new.message_template), "
-                    "send_hour=new.send_hour, send_minute=new.send_minute, "
-                    "tz_name=IFNULL(new.tz_name, tz_name), use_embed=IFNULL(new.use_embed, use_embed)",
+                    "VALUES (%s, %s, %s, %s, %s, %s, %s, 1) "
+                    "ON DUPLICATE KEY UPDATE guild_id = birthday_settings.guild_id",
                     (gid, channel.id if channel else None, "", 9, 0, FALLBACK_TZ, 1)
                 )
                 if channel is not None:
