@@ -502,9 +502,9 @@ class BotIPC:
             web.post("/ipc/goals/delete", self._handle_goals_delete2),
             web.post("/ipc/goals/activate", self._handle_goals_activate2),
             # Counting
-            web.post("/ipc/counting/get", self._handle_counting_get),
-            web.post("/ipc/counting/set", self._handle_counting_set),
-            web.post("/ipc/counting/disable", self._handle_counting_disable),
+            web.post("/ipc/counting/get", self._handle_counting_get2),
+            web.post("/ipc/counting/set", self._handle_counting_set2),
+            web.post("/ipc/counting/disable", self._handle_counting_disable2),
             # Tags / Custom Commands
             web.post("/ipc/tags/list", self._handle_tags_list),
             web.post("/ipc/tags/get", self._handle_tags_get),
@@ -1070,6 +1070,73 @@ class BotIPC:
         except Exception:
             logger.exception("IPC goals activate failed (v2)")
             return web.json_response({"success": False, "code": "activate_failed"}, status=500)
+
+    # =============================
+    #            Counting v2
+    # =============================
+
+    async def _handle_counting_get2(self, request: web.Request) -> web.Response:
+        if not self._auth(request):
+            return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+        data = await self._json(request)
+        try:
+            guild_id = int(data.get("guild_id"))
+        except Exception:
+            return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+        try:
+            async with self.bot.pool.acquire() as conn:
+                async with conn.cursor() as cur:
+                    await cur.execute("SELECT channelID, number FROM counter WHERE guildID=%s", (guild_id,))
+                    row = await cur.fetchone()
+            if not row:
+                return web.json_response({"success": True, "data": {"enabled": False, "channel_id": None, "current": None}}, status=200)
+            return web.json_response({"success": True, "data": {"enabled": True, "channel_id": str(row[0]), "current": int(row[1] or 1)}}, status=200)
+        except Exception:
+            logger.exception("IPC counting get failed (v2)")
+            return web.json_response({"success": False, "code": "get_failed"}, status=500)
+
+    async def _handle_counting_set2(self, request: web.Request) -> web.Response:
+        if not self._auth(request):
+            return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+        data = await self._json(request)
+        try:
+            guild_id = int(data.get("guild_id"))
+            channel_id = int(data.get("channel_id"))
+        except Exception:
+            return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+        try:
+            g = self.bot.get_guild(guild_id)
+            if g is None:
+                return web.json_response({"success": False, "code": "guild_not_found"}, status=404)
+            ch = g.get_channel(channel_id)
+            if ch is None:
+                return web.json_response({"success": False, "code": "channel_not_found"}, status=404)
+            async with self.bot.pool.acquire() as conn:
+                async with conn.cursor() as cur:
+                    await cur.execute("DELETE FROM counter WHERE guildID=%s", (guild_id,))
+                    await cur.execute("INSERT INTO counter (guildID, channelID, number) VALUES (%s,%s,%s)", (guild_id, channel_id, 1))
+            return web.json_response({"success": True, "channel_id": str(channel_id)}, status=200)
+        except Exception:
+            logger.exception("IPC counting set failed (v2)")
+            return web.json_response({"success": False, "code": "set_failed"}, status=500)
+
+    async def _handle_counting_disable2(self, request: web.Request) -> web.Response:
+        if not self._auth(request):
+            return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+        data = await self._json(request)
+        try:
+            guild_id = int(data.get("guild_id"))
+        except Exception:
+            return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+        try:
+            async with self.bot.pool.acquire() as conn:
+                async with conn.cursor() as cur:
+                    await cur.execute("DELETE FROM counter WHERE guildID=%s", (guild_id,))
+                    deleted = cur.rowcount or 0
+            return web.json_response({"success": True, "disabled": bool(deleted > 0)}, status=200)
+        except Exception:
+            logger.exception("IPC counting disable failed (v2)")
+            return web.json_response({"success": False, "code": "disable_failed"}, status=500)
 
     # =============================
     #            Notifier
