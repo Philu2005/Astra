@@ -1487,6 +1487,53 @@ def lookup_members(guild_id: int):
         return jsonify(success=False, error="Failed to lookup members"), 500
 
 
+@api_bp.route("/discord/users/<int:user_id>/profile", methods=["GET"]) 
+@require_service_auth
+def get_discord_user_profile(user_id: int):
+    """Gibt Basis-Profilinformationen zu einer Discord-User-ID zurück.
+    Verwendet die bestehende interne IPC-Verbindung zum Bot.
+    """
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+
+    # user_id validieren (Format + >0)
+    uid = validate_user_id(str(user_id))
+    if uid is None:
+        return jsonify(success=False, error="Invalid user_id"), 400
+
+    try:
+        status, resp = _ipc_request("/ipc/discord/user_profile", {"user_id": uid})
+    except Exception:
+        logger.exception("IPC user_profile request failed for user %s", uid)
+        return jsonify(success=False, error="IPC unavailable"), 503
+
+    # Status-Abbildung
+    if status == 200 and isinstance(resp, dict) and resp.get("success"):
+        p = resp.get("profile") or {}
+        profile = {
+            "user_id": p.get("user_id") or str(uid),
+            "username": p.get("username") or "",
+            "global_name": p.get("global_name"),
+            "display_name": p.get("display_name") or p.get("global_name") or p.get("username") or "",
+            "avatar_url": p.get("avatar_url") or "",
+        }
+        return jsonify(success=True, profile=profile), 200
+
+    if status == 404 or (isinstance(resp, dict) and resp.get("code") in {"user_not_found"}):
+        return jsonify(success=False, error="User not found"), 404
+
+    if status in (401, 403):
+        # interne Autorisierung oder Bot verweigert – als Service-Problem weitergeben
+        return jsonify(success=False, error="Forbidden"), 403
+
+    if status in (502, 503, 504):
+        return jsonify(success=False, error="Service not ready"), 503
+
+    # Unbekannter Fehler
+    err_code = resp.get("code") if isinstance(resp, dict) else "profile_failed"
+    return jsonify(success=False, error=err_code), status or 500
+
+
 # Serverweite Löschung aller Warns einer Guild
 @api_bp.route("/moderation/warns/<int:guild_id>", methods=["DELETE"])
 @require_service_auth

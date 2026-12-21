@@ -465,6 +465,8 @@ class BotIPC:
             web.post("/ipc/resources/categories", self._handle_categories),
             web.post("/ipc/resources/members/lookup", self._handle_members_lookup),
             web.post("/ipc/resources/emojis", self._handle_emojis),
+            # Benutzerprofil-Auflösung (global, nicht guild-gebunden)
+            web.post("/ipc/discord/user_profile", self._handle_user_profile),
             # Neue Profil-Endpunkte (Guild-spezifisch für den Bot)
             web.post("/ipc/profile/nickname", self._handle_profile_nickname),
             web.post("/ipc/profile/avatar", self._handle_profile_avatar),
@@ -2069,6 +2071,80 @@ class BotIPC:
         except Exception:
             logger.exception("IPC members lookup handler error")
             return web.json_response({"success": False, "code": "lookup_failed"}, status=500)
+
+    async def _handle_user_profile(self, request: web.Request) -> web.Response:
+        """Ermittelt ein globales Discord-Benutzerprofil anhand einer User-ID.
+        Verwendet den vorhandenen Bot-Client, versucht zuerst den lokalen Cache,
+        fällt ansonsten auf fetch_user() zurück. Gibt einheitliche Felder zurück.
+        """
+        if not self._auth(request):
+            return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+        data = await self._json(request)
+        try:
+            user_id_raw = data.get("user_id")
+            if user_id_raw is None:
+                return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+
+            try:
+                uid = int(user_id_raw)
+                if uid <= 0:
+                    raise ValueError
+            except Exception:
+                return web.json_response({"success": False, "code": "invalid_user_id"}, status=400)
+
+            # Bot-Client vorhanden?
+            bot = self.bot
+            if bot is None or not getattr(bot, "user", None):
+                return web.json_response({"success": False, "code": "client_unavailable"}, status=503)
+
+            # Zuerst Cache
+            user: discord.User | discord.Member | None = bot.get_user(uid)
+            cache_hit = user is not None
+            if user is None:
+                # Timeout aus Env konfigurierbar
+                try:
+                    timeout_val = float(os.getenv("ASTRA_USER_FETCH_TIMEOUT", "6"))
+                except Exception:
+                    timeout_val = 6.0
+
+                try:
+                    async def _fetch():
+                        return await bot.fetch_user(uid)
+
+                    user = await asyncio.wait_for(_fetch(), timeout=timeout_val)
+                except asyncio.TimeoutError:
+                    logger.warning("IPC user_profile fetch timed out for user %s", uid)
+                    return web.json_response({"success": False, "code": "timeout"}, status=504)
+                except discord.NotFound:
+                    return web.json_response({"success": False, "code": "user_not_found"}, status=404)
+                except discord.Forbidden:
+                    # Sollte bei fetch_user selten passieren, aber sicherheitshalber
+                    return web.json_response({"success": False, "code": "forbidden"}, status=403)
+                except discord.HTTPException as e:
+                    logger.warning("IPC user_profile HTTP error for user %s: %s", uid, e)
+                    return web.json_response({"success": False, "code": "upstream_error"}, status=502)
+                except Exception:
+                    logger.exception("IPC user_profile unexpected failure for user %s", uid)
+                    return web.json_response({"success": False, "code": "fetch_failed"}, status=500)
+
+            try:
+                avatar_url = str(user.display_avatar.url) if getattr(user, "display_avatar", None) else ""
+            except Exception:
+                avatar_url = ""
+
+            profile = {
+                "user_id": str(user.id),
+                "username": getattr(user, "name", None) or "",
+                "global_name": getattr(user, "global_name", None),
+                "display_name": getattr(user, "global_name", None) or getattr(user, "name", ""),
+                "avatar_url": avatar_url,
+            }
+
+            logger.info("IPC user_profile resolved user=%s cache_hit=%s", uid, cache_hit)
+            return web.json_response({"success": True, "profile": profile}, status=200)
+        except Exception:
+            logger.exception("IPC user_profile handler error")
+            return web.json_response({"success": False, "code": "profile_failed"}, status=500)
 
     # =============================
     #   Guild-spezifisches Profil
