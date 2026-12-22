@@ -42,6 +42,12 @@ except ImportError:
     import gzip
     _HAS_ZSTD = False
 
+# Sicherheits-Limits gegen Kompressionsbomben & übermäßige Nutzung
+MAX_COMPRESSED_BACKUP_BYTES = 50 * 1024 * 1024      # 50 MiB
+MAX_UNCOMPRESSED_BACKUP_BYTES = 64 * 1024 * 1024    # 64 MiB
+MAX_JSON_NODES = 100_000                            # maximale Anzahl an Knoten (Keys + List-Elemente)
+MAX_JSON_DEPTH = 64                                 # maximale Schachtelungstiefe
+
 class BackupFileFormat(T.TypedDict):
     ext: str
     compress: T.Callable[[bytes], bytes]
@@ -435,7 +441,7 @@ class BackupCog(commands.Cog):
                     raise RuntimeError("Guild nicht gefunden oder Bot nicht drauf.")
 
                 if job["type"] == "restore":
-                    data, _ = await self._fetch_backup(job["code"])
+                    data, _ = await self._fetch_backup(job["code"], guild_id=guild.id)
                     created_objs = await self._restore_to_guild(guild, data, job["job_id"])
                     await self._update_job(job["job_id"], status="done", created_objects=dumps(created_objs).decode())
                     await self._edit_progress_embed(job["job_id"], final_status="Fertig", color=get_current_colour())
@@ -488,20 +494,56 @@ class BackupCog(commands.Cog):
                 raise
         raise RuntimeError("Konnte keinen eindeutigen Backup-Code erzeugen.")
 
-    async def _fetch_backup(self, code: str) -> tuple[dict, dict]:
+    async def _fetch_backup(self, code: str, *, guild_id: int | None = None) -> tuple[dict, dict]:
+        """Lädt ein Backup inkl. optionaler Guild-Isolation.
+
+        Wenn guild_id gesetzt ist, muss das Backup zu dieser Guild gehören.
+        """
         async with self.pool.acquire() as conn, conn.cursor(aiomysql.DictCursor) as cur:
             await cur.execute("SELECT * FROM backups WHERE code=%s", (code,))
             row = await cur.fetchone()
             if not row:
                 raise commands.UserInputError("Backup nicht gefunden.")
+            if guild_id is not None and int(row.get("guild_id")) != int(guild_id):
+                # Keine Details über fremde Backups leaken
+                raise commands.UserInputError("Backup nicht gefunden.")
+
         blob = row["data_blob"]
         buf = memoryview(blob)
 
+        # Streaming-ähnliches Dekomprimieren mit Größenlimit
         if buf[:4] == ZSTD_MAGIC:
-            raw = zstd.ZstdDecompressor().decompress(buf)
+            dctx = zstd.ZstdDecompressor()
+            with dctx.stream_reader(io.BytesIO(blob)) as reader:
+                out = io.BytesIO()
+                chunk_size = 64 * 1024
+                total = 0
+                while True:
+                    chunk = reader.read(chunk_size)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > MAX_UNCOMPRESSED_BACKUP_BYTES:
+                        raise commands.UserInputError("Backup-Datei zu groß nach Entpacken.")
+                    out.write(chunk)
+                raw = out.getvalue()
         elif buf[:2] == b"\x1f\x8b":
-            raw = gzip.decompress(buf)
+            gz = gzip.GzipFile(fileobj=io.BytesIO(blob), mode="rb")
+            out = io.BytesIO()
+            chunk_size = 64 * 1024
+            total = 0
+            while True:
+                chunk = gz.read(chunk_size)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_UNCOMPRESSED_BACKUP_BYTES:
+                    raise commands.UserInputError("Backup-Datei zu groß nach Entpacken.")
+                out.write(chunk)
+            raw = out.getvalue()
         else:
+            if len(blob) > MAX_UNCOMPRESSED_BACKUP_BYTES:
+                raise commands.UserInputError("Backup-Datei zu groß.")
             raw = blob
 
         return loads(raw), row
@@ -549,19 +591,45 @@ class BackupCog(commands.Cog):
         # zstd (Magic Bytes)
         if buf[:4] == ZSTD_MAGIC:
             try:
-                raws.append(zstd.ZstdDecompressor().decompress(buf))
+                dctx = zstd.ZstdDecompressor()
+                with dctx.stream_reader(io.BytesIO(data)) as reader:
+                    out = io.BytesIO()
+                    chunk_size = 64 * 1024
+                    total = 0
+                    while True:
+                        chunk = reader.read(chunk_size)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > MAX_UNCOMPRESSED_BACKUP_BYTES:
+                            raise ValueError("zu groß")
+                        out.write(chunk)
+                    raws.append(out.getvalue())
             except Exception:
                 pass
 
         # gzip (1F 8B)
         if buf[:2] == b"\x1f\x8b":
             try:
-                raws.append(gzip.decompress(buf))
+                gz = gzip.GzipFile(fileobj=io.BytesIO(data), mode="rb")
+                out = io.BytesIO()
+                chunk_size = 64 * 1024
+                total = 0
+                while True:
+                    chunk = gz.read(chunk_size)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > MAX_UNCOMPRESSED_BACKUP_BYTES:
+                        raise ValueError("zu groß")
+                    out.write(chunk)
+                raws.append(out.getvalue())
             except Exception:
                 pass
 
         # plain
-        raws.append(data)
+        if len(data) <= MAX_UNCOMPRESSED_BACKUP_BYTES:
+            raws.append(data)
         return raws
 
     async def _verify_and_fix_db_entry(self, code: str) -> None:
@@ -627,25 +695,55 @@ class BackupCog(commands.Cog):
         - 'overwrite=True' : vorhandener Code wird aktualisiert
         Rückgabe: effektiver Backup-Code in der DB.
         """
-        # 1) Versuche dekomprimieren → JSON parsen
+        # 0) Komprimierte Eingangsgröße begrenzen
+        if len(file_bytes) > MAX_COMPRESSED_BACKUP_BYTES:
+            raise commands.UserInputError("Backup-Datei zu groß.")
+
+        # 1) Versuche dekomprimieren (Streaming) → JSON parsen
         raw_candidates: list[bytes] = []
 
-        # zst / gz / weitere Formate aus BACKUP_EXPORT_FORMATS
         buf = memoryview(file_bytes)
 
-        if buf[:4] == ZSTD_MAGIC:
-            raw_candidates.append(zstd.ZstdDecompressor().decompress(buf))
-        elif buf[:2] == b"\x1f\x8b":
-            raw_candidates.append(gzip.decompress(buf))
-        else:
-            raw_candidates.append(file_bytes)
-
-        # plain bytes als UTF-8 (json / txt)
-        if not raw_candidates:
-            try:
+        try:
+            if buf[:4] == ZSTD_MAGIC:
+                dctx = zstd.ZstdDecompressor()
+                with dctx.stream_reader(io.BytesIO(file_bytes)) as reader:
+                    out = io.BytesIO()
+                    chunk_size = 64 * 1024
+                    total = 0
+                    while True:
+                        chunk = reader.read(chunk_size)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > MAX_UNCOMPRESSED_BACKUP_BYTES:
+                            raise commands.UserInputError("Backup-Datei zu groß nach Entpacken.")
+                        out.write(chunk)
+                    raw_candidates.append(out.getvalue())
+            elif buf[:2] == b"\x1f\x8b":
+                gz = gzip.GzipFile(fileobj=io.BytesIO(file_bytes), mode="rb")
+                out = io.BytesIO()
+                chunk_size = 64 * 1024
+                total = 0
+                while True:
+                    chunk = gz.read(chunk_size)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > MAX_UNCOMPRESSED_BACKUP_BYTES:
+                        raise commands.UserInputError("Backup-Datei zu groß nach Entpacken.")
+                    out.write(chunk)
+                raw_candidates.append(out.getvalue())
+            else:
+                if len(file_bytes) > MAX_UNCOMPRESSED_BACKUP_BYTES:
+                    raise commands.UserInputError("Backup-Datei zu groß.")
                 raw_candidates.append(file_bytes)
-            except Exception:
-                pass
+        except commands.UserInputError:
+            raise
+        except Exception:
+            # Dekomprimierung fehlgeschlagen → versuchen, als Klartext weiterzumachen
+            if len(file_bytes) <= MAX_UNCOMPRESSED_BACKUP_BYTES:
+                raw_candidates.append(file_bytes)
 
         doc = None
         last_err = None
@@ -712,6 +810,23 @@ class BackupCog(commands.Cog):
         version = int(doc.get("backup_version") or BACKUP_VERSION)
         code_in_file = (doc.get("code") or "").strip() or gen_backup_code()
 
+        # 2b) Strukturbegrenzungen (Tiefe/Knoten) prüfen
+        def _walk_limits(node: T.Any, depth: int = 0) -> int:
+            if depth > MAX_JSON_DEPTH:
+                raise commands.UserInputError("Backup-Daten sind zu tief verschachtelt.")
+            count = 1
+            if isinstance(node, dict):
+                for k, v in node.items():
+                    count += _walk_limits(v, depth + 1)
+            elif isinstance(node, list):
+                for v in node:
+                    count += _walk_limits(v, depth + 1)
+            return count
+
+        total_nodes = _walk_limits(doc)
+        if total_nodes > MAX_JSON_NODES:
+            raise commands.UserInputError("Backup-Daten enthalten zu viele Elemente.")
+
         # 3) Hash/Includes aus payload berechnen
         payload_raw = dumps(payload)
         digest = blake128(payload_raw)
@@ -725,8 +840,12 @@ class BackupCog(commands.Cog):
         )  # type: ignore
 
         async with self.pool.acquire() as conn, conn.cursor() as cur:
-            await cur.execute("SELECT 1 FROM backups WHERE code=%s", (code_in_file,))
-            exists = await cur.fetchone()
+            await cur.execute("SELECT guild_id FROM backups WHERE code=%s", (code_in_file,))
+            row = await cur.fetchone()
+            exists = bool(row)
+            if exists and overwrite and int(row[0]) != int(guild_id):
+                # Niemals fremde Guild überschreiben
+                raise commands.UserInputError("Backup-Code gehört zu einer anderen Guild und kann nicht überschrieben werden.")
             if exists and not overwrite:
                 code = gen_backup_code()
             else:
@@ -1417,7 +1536,7 @@ class Backup(app_commands.Group):
 
         cog = self._cog()
         try:
-            await cog._fetch_backup(code)
+            await cog._fetch_backup(code, guild_id=interaction.guild_id)
         except Exception as e:
             await interaction.response.send_message("<:Astra_x:1141303954555289600> Der Backup-Code war ungültig.", ephemeral=True)
             return

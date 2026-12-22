@@ -22,6 +22,7 @@ import base64
 from typing import Tuple
 
 from aiohttp import web
+import hmac
 
 logger = logging.getLogger("astra.ipc")
 
@@ -36,7 +37,20 @@ class BotIPC:
         self._site: Optional[web.TCPSite] = None
 
     def _auth(self, request: web.Request) -> bool:
-        return self.secret and request.headers.get("X-Astra-IPC-Key") == self.secret
+        """Konstante-Zeit-Authentifizierung über Service-Key.
+
+        - Verwendet hmac.compare_digest für Timing-Schutz.
+        - Leere Secrets werden abgelehnt.
+        """
+        key = request.headers.get("X-Astra-IPC-Key") or ""
+        secret = self.secret or ""
+        if not secret:
+            # Ohne Secret niemals autorisieren
+            return False
+        try:
+            return hmac.compare_digest(key, secret)
+        except Exception:
+            return False
 
     async def _json(self, request: web.Request) -> dict:
         try:
@@ -1778,7 +1792,14 @@ class BotIPC:
             cog = self.bot.get_cog("BackupCog")
             if cog is None:
                 return web.json_response({"success": False, "code": "cog_unavailable"}, status=503)
-            await cog._fetch_backup(code)
+            # Strikte Guild-Isolation: prüfe, dass der Code zu dieser Guild gehört
+            async with self.bot.pool.acquire() as conn, conn.cursor() as cur:
+                await cur.execute("SELECT guild_id FROM backups WHERE code=%s", (code,))
+                row = await cur.fetchone()
+            if not row or int(row[0]) != guild_id:
+                return web.json_response({"success": False, "code": "not_found"}, status=404)
+            # Backup laden (zusätzliche Validierung im Cog)
+            await cog._fetch_backup(code, guild_id=guild_id)
             job_id = await cog._queue_job(guild_id, "restore", code)
             job_row = await cog._fetch_job(job_id)
             asyncio.create_task(cog._run_job(job_row))
@@ -1881,15 +1902,19 @@ class BotIPC:
             if cog is None:
                 return web.json_response({"success": False, "code": "cog_unavailable"}, status=503)
 
+            # Eingangsgrößen prüfen: Base64 Länge limitiert (~66% Overhead einkalkuliert)
+            if len(file_b64) > 70 * 1024 * 1024:  # ~70 MiB Base64-String
+                return web.json_response({"success": False, "code": "file_too_large"}, status=413)
             try:
                 raw = base64.b64decode(file_b64, validate=True)
             except Exception:
                 return web.json_response({"success": False, "code": "invalid_base64"}, status=400)
 
-            # Weiche Größenbegrenzung (50 MiB)
+            # Harte Größenbegrenzung für komprimierte Daten (50 MiB)
             if len(raw) > 50 * 1024 * 1024:
                 return web.json_response({"success": False, "code": "file_too_large"}, status=413)
 
+            # Import übernimmt Streaming‑Decompression & JSON‑Limits
             code = await cog._import_backup_bytes(raw, guild_id=guild_id, overwrite=overwrite)
             # Optional: DB-Eintrag prüfen/reparieren wie im Slash-Command
             try:

@@ -1571,6 +1571,7 @@ class DevTools(commands.Cog):
         await ctx.send(f"```py\n{self.format_output(output)}```")
 
     @commands.command()
+    @commands.is_owner()
     async def ownercheckall(self, ctx):
         app = await self.bot.application_info()
 
@@ -1589,14 +1590,43 @@ class DevTools(commands.Cog):
     @commands.command(name="shell")
     @commands.is_owner()
     async def shell_command(self, ctx, *, command: str):
-        """Führt Shell-Befehl aus."""
+        """Führt einen begrenzt erlaubten Systembefehl ohne Shell aus.
+
+        - Keine Shell-Interpretation (shell=False)
+        - Whitelist einfacher Basisbefehle
+        - Gefährliche Zeichen werden abgewiesen
+        """
         self.commands_run += 1
+        import shlex
+
+        # Harte Ablehnung gefährlicher Metazeichen
+        if any(c in command for c in [';', '|', '&', '>', '<', '$', '`', '\\n']):
+            await ctx.send("❌ Unzulässige Zeichen im Befehl.")
+            return
+
         try:
-            output = subprocess.check_output(command, shell=True, stderr=subprocess.STDOUT, text=True, timeout=15)
+            args = shlex.split(command)
+        except Exception:
+            await ctx.send("❌ Konnte Befehl nicht parsen.")
+            return
+
+        if not args:
+            await ctx.send("❌ Kein Befehl angegeben.")
+            return
+
+        # Whitelist der Start-Befehle
+        allowed = {"git", "python3", "python", "pip", "df", "free", "uptime", "ls", "cat", "echo"}
+        if args[0] not in allowed:
+            await ctx.send("❌ Dieser Befehl ist nicht erlaubt.")
+            return
+
+        # Lauftzeit & Ausgabelimit
+        try:
+            output = subprocess.check_output(args, shell=False, stderr=subprocess.STDOUT, text=True, timeout=15)
             output = self.format_output(output)
             await ctx.send(f"```bash\n{output}```")
         except subprocess.CalledProcessError as e:
-            output = self.format_output(e.output)
+            output = self.format_output(e.output or str(e))
             await ctx.send(f"```bash\nFehler:\n{output}```")
         except Exception as e:
             await ctx.send(f"Exception: {e}")

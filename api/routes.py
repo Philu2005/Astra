@@ -471,6 +471,7 @@ def health_ready():
     return jsonify(success=True, ready=key_present), 200
 
 @api_bp.route("/diagnostics/guild-state", methods=["GET"])
+@require_service_auth
 def diagnostics_guild_state():
     """Temporäre Diagnose des Guild-State im laufenden API-Prozess."""
     import os
@@ -2113,6 +2114,32 @@ def put_autorole(guild_id: int):
             except Exception:
                 pass
 
+        # Zusätzliche, serverseitige Berechtigungsprüfung:
+        # - Benutzer muss Manage Roles (oder Admin/Owner) besitzen
+        # - Benutzer darf nur Rollen unterhalb seiner höchsten Rolle wählen
+        # - Bot muss die Rolle verwalten können (Position)
+        if live_guild is not None and role_from_live:
+            # Benutzerberechtigungen prüfen
+            try:
+                member = live_guild.get_member(int(user_id))
+            except Exception:
+                member = None
+            if member is None:
+                return False, "forbidden"
+            perms = getattr(member, "guild_permissions", None)
+            is_admin = bool(getattr(perms, "administrator", False)) if perms else False
+            can_manage_roles = bool(getattr(perms, "manage_roles", False)) if perms else False
+            is_owner = (getattr(live_guild, "owner_id", None) == getattr(member, "id", None))
+            if not (is_owner or is_admin or can_manage_roles):
+                return False, "forbidden"
+            # Hierarchie des Benutzers
+            try:
+                top_user_role = getattr(member, "top_role", None)
+                if top_user_role is None or role >= top_user_role:
+                    return False, "role_above_user"
+            except Exception:
+                return False, "forbidden"
+
         # Hierarchie mit Bot nur prüfen, wenn eine Live‑Guild UND eine Live‑Role vorliegt
         if bot is not None and live_guild is not None and role_from_live:
             g = live_guild
@@ -2136,6 +2163,8 @@ def put_autorole(guild_id: int):
                 return jsonify(success=False, code="role_not_found", error="Rolle existiert nicht auf diesem Server."), 400
             if code == "role_not_manageable":
                 return jsonify(success=False, code="invalid_role", error="Die ausgewählte Rolle kann nicht verwaltet werden."), 400
+            if code in {"forbidden", "role_above_user"}:
+                return jsonify(success=False, code="forbidden", error="Unzureichende Berechtigungen für diese Rolle."), 403
             return jsonify(success=False, code="invalid_role", error="Ungültige Rolle."), 400
 
     if bot_enabled is True and bot_role_id is not None:
@@ -2145,6 +2174,8 @@ def put_autorole(guild_id: int):
                 return jsonify(success=False, code="role_not_found", error="Rolle existiert nicht auf diesem Server."), 400
             if code == "role_not_manageable":
                 return jsonify(success=False, code="invalid_role", error="Die ausgewählte Rolle kann nicht verwaltet werden."), 400
+            if code in {"forbidden", "role_above_user"}:
+                return jsonify(success=False, code="forbidden", error="Unzureichende Berechtigungen für diese Rolle."), 403
             return jsonify(success=False, code="invalid_role", error="Ungültige Rolle."), 400
 
     pool = api_db.get_pool()
@@ -2378,6 +2409,23 @@ def create_reactionrole(guild_id: int):
     if error:
         return error
 
+    # Zusätzliche Prüfung: Benutzer muss Manage Roles besitzen (oder Admin/Owner) und darf nur eigene Hierarchie einhalten
+    raw_user_id = request.args.get("user_id") or request.headers.get("X-User-ID")
+    user_id = validate_user_id(raw_user_id)
+    bot = get_bot_instance()
+    if user_id is None or bot is None:
+        return jsonify(success=False, error="Forbidden: Insufficient permissions"), 403
+    live_guild = bot.get_guild(guild_id)
+    member = live_guild.get_member(user_id) if live_guild is not None else None
+    if member is None:
+        return jsonify(success=False, error="Forbidden: Insufficient permissions"), 403
+    perms = getattr(member, "guild_permissions", None)
+    is_admin = bool(getattr(perms, "administrator", False)) if perms else False
+    can_manage_roles = bool(getattr(perms, "manage_roles", False)) if perms else False
+    is_owner = (getattr(live_guild, "owner_id", None) == getattr(member, "id", None)) if live_guild else False
+    if not (is_owner or is_admin or can_manage_roles):
+        return jsonify(success=False, error="Forbidden: Insufficient permissions"), 403
+
     payload = request.get_json(silent=True) or {}
     channel_id = validate_user_id(payload.get("channel_id"))
     style = (payload.get("style") or "").strip().lower()
@@ -2581,6 +2629,23 @@ def update_reactionrole_meta(guild_id: int, message_id: int):
     if error:
         return error
 
+    # Zusätzliche Prüfung: Benutzer muss Manage Roles besitzen (oder Admin/Owner)
+    raw_user_id = request.args.get("user_id") or request.headers.get("X-User-ID")
+    user_id = validate_user_id(raw_user_id)
+    bot = get_bot_instance()
+    if user_id is None or bot is None:
+        return jsonify(success=False, error="Forbidden: Insufficient permissions"), 403
+    _g_live = bot.get_guild(guild_id)
+    member = _g_live.get_member(user_id) if _g_live is not None else None
+    if member is None:
+        return jsonify(success=False, error="Forbidden: Insufficient permissions"), 403
+    perms = getattr(member, "guild_permissions", None)
+    is_admin = bool(getattr(perms, "administrator", False)) if perms else False
+    can_manage_roles = bool(getattr(perms, "manage_roles", False)) if perms else False
+    is_owner = (getattr(_g_live, "owner_id", None) == getattr(member, "id", None)) if _g_live else False
+    if not (is_owner or is_admin or can_manage_roles):
+        return jsonify(success=False, error="Forbidden: Insufficient permissions"), 403
+
     payload = request.get_json(silent=True) or {}
     allowed = {"embed_title", "embed_description", "embed_color", "embed_image", "embed_thumbnail", "style"}
     update_data = {k: v for k, v in payload.items() if k in allowed}
@@ -2700,6 +2765,23 @@ def update_reactionrole_entries(guild_id: int, message_id: int):
     guild, error = _require_guild_and_perm_basic(guild_id)
     if error:
         return error
+
+    # Zusätzliche Prüfung: Benutzer muss Manage Roles besitzen (oder Admin/Owner)
+    raw_user_id = request.args.get("user_id") or request.headers.get("X-User-ID")
+    user_id = validate_user_id(raw_user_id)
+    bot = get_bot_instance()
+    if user_id is None or bot is None:
+        return jsonify(success=False, error="Forbidden: Insufficient permissions"), 403
+    b_guild_live = bot.get_guild(guild_id)
+    member = b_guild_live.get_member(user_id) if b_guild_live is not None else None
+    if member is None:
+        return jsonify(success=False, error="Forbidden: Insufficient permissions"), 403
+    perms = getattr(member, "guild_permissions", None)
+    is_admin = bool(getattr(perms, "administrator", False)) if perms else False
+    can_manage_roles = bool(getattr(perms, "manage_roles", False)) if perms else False
+    is_owner = (getattr(b_guild_live, "owner_id", None) == getattr(member, "id", None)) if b_guild_live else False
+    if not (is_owner or is_admin or can_manage_roles):
+        return jsonify(success=False, error="Forbidden: Insufficient permissions"), 403
 
     payload = request.get_json(silent=True) or {}
     entries = payload.get("entries")
@@ -3008,6 +3090,15 @@ def delete_reactionrole(guild_id: int, message_id: int):
     perm_info = check_user_guild_permissions(None, guild, user_id, allow_api_fetch=False)
     if perm_info is None:
         return jsonify(success=False, error="Forbidden: Insufficient permissions"), 403
+    # Zusätzlich: Manage Roles (oder Admin/Owner) verlangen
+    if isinstance(guild, discord.Guild):
+        member = guild.get_member(user_id)
+        perms = getattr(member, "guild_permissions", None) if member else None
+        is_admin = bool(getattr(perms, "administrator", False)) if perms else False
+        can_manage_roles = bool(getattr(perms, "manage_roles", False)) if perms else False
+        is_owner = (getattr(guild, "owner_id", None) == getattr(member, "id", None)) if member else False
+        if not (is_owner or is_admin or can_manage_roles):
+            return jsonify(success=False, error="Forbidden: Insufficient permissions"), 403
 
     # Optional: Discord‑Nachricht löschen (best effort), unabhängig von DB‑Löschung
     # Versuche, die Nachricht zu löschen (best effort)
@@ -4494,8 +4585,20 @@ def post_personalization_avatar(guild_id: int):
     if "file" not in request.files:
         return jsonify(success=False, error="No file"), 400
     file = request.files["file"]
+    # Begrenztes Einlesen (Streaming) – Schutz vor großen Dateien
     try:
-        data = file.read()
+        stream = getattr(file, "stream", None) or file
+        data_chunks = []
+        total = 0
+        while True:
+            chunk = stream.read(64 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_IMAGE_BYTES:
+                return jsonify(success=False, error="File too large"), 400
+            data_chunks.append(chunk)
+        data = b"".join(data_chunks)
     except Exception:
         return jsonify(success=False, error="Failed to read file"), 400
 
@@ -4564,8 +4667,20 @@ def post_personalization_banner(guild_id: int):
     if "file" not in request.files:
         return jsonify(success=False, error="No file"), 400
     file = request.files["file"]
+    # Begrenztes Einlesen (Streaming) – Schutz vor großen Dateien
     try:
-        data = file.read()
+        stream = getattr(file, "stream", None) or file
+        data_chunks = []
+        total = 0
+        while True:
+            chunk = stream.read(64 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_IMAGE_BYTES:
+                return jsonify(success=False, error="File too large"), 400
+            data_chunks.append(chunk)
+        data = b"".join(data_chunks)
     except Exception:
         return jsonify(success=False, error="Failed to read file"), 400
 
