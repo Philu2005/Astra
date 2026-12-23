@@ -1,12 +1,17 @@
 import asyncio
 import unittest
 
+import discord
 from discord.ext import commands
 
 
 class DummyBot(commands.Bot):
     def __init__(self):
-        super().__init__(command_prefix="!")
+        # discord.py >= 2.x benötigt intents als Pflicht‑Argument
+        intents = discord.Intents.none()
+        super().__init__(command_prefix="!", intents=intents)
+        # Minimale Attribute, die in Cogs erwartet werden könnten
+        self.pool = None
 
 
 class BackupImportLimitsTest(unittest.IsolatedAsyncioTestCase):

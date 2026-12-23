@@ -1,4 +1,5 @@
 import json
+import os
 import types
 
 from api.app import create_app
@@ -6,7 +7,12 @@ from api.guild_state import guild_state_store
 from api import db as api_db_module
 
 
+# Stellt sicher, dass App‑Auth denselben Schlüssel nutzt wie die Tests
+os.environ.setdefault("ASTRA_INTERNAL_API_KEY", "test-key")
+
+
 def _auth_headers():
+    # Die API erwartet "Authorization: Bearer <key>"
     return {"Authorization": "Bearer test-key"}
 
 

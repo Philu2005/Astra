@@ -21,12 +21,15 @@ class IPCAuthTest(unittest.TestCase):
 
 
 import asyncio
+import discord
 from discord.ext import commands
 
 
 class DummyBot(commands.Bot):
     def __init__(self):
-        super().__init__(command_prefix="!")
+        intents = discord.Intents.none()
+        super().__init__(command_prefix="!", intents=intents)
+        self.pool = None
 
 
 class FakeCursor:
