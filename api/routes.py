@@ -6415,6 +6415,7 @@ def create_goal(guild_id: int):
                 "reward_role_id": reward_role_id,
                 "reward_text": reward_text,
                 "conditions": conditions,
+                "created_by": request.args.get("user_id"),
             },
             timeout=15.0,
         )
@@ -6428,6 +6429,75 @@ def create_goal(guild_id: int):
     if status in (401, 502, 503, 504):
         return jsonify(success=False, error="Service not ready"), 503
     return jsonify(success=False, error=(data.get("code") if isinstance(data, dict) else "create_failed")), 500
+
+
+@api_bp.route("/goals/<int:guild_id>/<int:goal_id>", methods=["PATCH"])
+@require_service_auth
+def update_goal(guild_id: int, goal_id: int):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+    _, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+    payload = request.get_json(silent=True) or {}
+    try:
+        channel_id = int(payload.get("channel_id"))
+        ends_at = _parse_unix_timestamp(payload.get("ends_at"))
+        reward_role_id = int(payload["reward_role_id"]) if payload.get("reward_role_id") else None
+        reward_text = str(payload.get("reward_text") or "").strip() or None
+        conditions = payload.get("conditions") or []
+        if not channel_id or not ends_at or not isinstance(conditions, list) or not conditions:
+            raise ValueError()
+        allowed = {"messages", "voice_minutes", "xp", "levelups", "new_users", "ban_free", "commands_used"}
+        seen = set()
+        normalized = []
+        for condition in conditions:
+            typ = str(condition.get("type") or "").strip()
+            target = int(condition.get("target"))
+            if typ not in allowed or target <= 0 or typ in seen:
+                raise ValueError()
+            seen.add(typ)
+            normalized.append({"type": typ, "target": target})
+    except Exception:
+        return jsonify(success=False, error="Invalid payload"), 400
+    try:
+        status, data = _ipc_request("/ipc/goals/update", {
+            "guild_id": guild_id, "goal_id": goal_id, "channel_id": channel_id,
+            "ends_at": ends_at, "reward_role_id": reward_role_id,
+            "reward_text": reward_text, "conditions": normalized,
+        }, timeout=20.0)
+    except Exception:
+        logger.exception("IPC goals update failed for guild %s goal %s", guild_id, goal_id)
+        return jsonify(success=False, error="IPC unavailable"), 503
+    if status == 200 and isinstance(data, dict):
+        return jsonify(data), 200
+    if status in (400, 404, 409):
+        return jsonify(success=False, error=(data.get("code") if isinstance(data, dict) else "bad_request")), status
+    if status in (401, 502, 503, 504):
+        return jsonify(success=False, error="Service not ready"), 503
+    return jsonify(success=False, error=(data.get("code") if isinstance(data, dict) else "update_failed")), 500
+
+
+@api_bp.route("/goals/<int:guild_id>/<int:goal_id>/finish", methods=["POST"])
+@require_service_auth
+def finish_goal(guild_id: int, goal_id: int):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+    _, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+    try:
+        status, data = _ipc_request("/ipc/goals/finish", {"guild_id": guild_id, "goal_id": goal_id}, timeout=15.0)
+    except Exception:
+        logger.exception("IPC goals finish failed for guild %s goal %s", guild_id, goal_id)
+        return jsonify(success=False, error="IPC unavailable"), 503
+    if status == 200 and isinstance(data, dict):
+        return jsonify(data), 200
+    if status == 404:
+        return jsonify(success=False, error="Not found"), 404
+    if status in (401, 502, 503, 504):
+        return jsonify(success=False, error="Service not ready"), 503
+    return jsonify(success=False, error=(data.get("code") if isinstance(data, dict) else "finish_failed")), status if status < 500 else 500
 
 
 @api_bp.route("/goals/<int:guild_id>/<int:goal_id>", methods=["DELETE"])

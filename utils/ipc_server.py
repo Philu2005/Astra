@@ -20,7 +20,7 @@ from typing import Any, Optional
 import discord
 import base64
 from typing import Tuple
-
+import time
 from aiohttp import web
 import hmac
 
@@ -521,6 +521,8 @@ class BotIPC:
             web.post("/ipc/goals/list", self._handle_goals_list2),
             web.post("/ipc/goals/status", self._handle_goals_status2),
             web.post("/ipc/goals/create", self._handle_goals_create2),
+            web.post("/ipc/goals/update", self._handle_goals_update2),
+            web.post("/ipc/goals/finish", self._handle_goals_finish2),
             web.post("/ipc/goals/delete", self._handle_goals_delete2),
             web.post("/ipc/goals/activate", self._handle_goals_activate2),
             # Counting
@@ -905,23 +907,29 @@ class BotIPC:
     # =============================
 
     async def _serialize_goal_v2(self, goal_row, cond_rows):
-        try:
-            return {
-                "goal_id": int(goal_row[0]),
-                "guild_id": str(goal_row[1]),
-                "started_at": int(goal_row[2] or 0),
-                "ends_at": int(goal_row[3] or 0),
-                "reward_role_id": str(goal_row[4]) if goal_row[4] else None,
-                "reward_text": goal_row[5],
-                "active": bool(goal_row[6]),
-                "channel_id": str(goal_row[7]) if goal_row[7] else None,
-                "message_id": str(goal_row[8]) if goal_row[8] else None,
-                "conditions": [
-                    {"type": c[0], "target": int(c[1] or 0), "progress": int(c[2] or 0)} for c in cond_rows
-                ],
-            }
-        except Exception:
-            return None
+        status = str(goal_row[9] or ("active" if bool(goal_row[6]) else "paused"))
+        conditions = []
+        for condition in cond_rows:
+            typ, target, progress = condition[:3]
+            announced = bool(condition[3]) if len(condition) > 3 else False
+            conditions.append({
+                "type": str(typ), "target": int(target or 0), "current": int(progress or 0),
+                "progress": int(progress or 0), "announced": announced,
+            })
+        return {
+            "id": str(goal_row[0]), "goal_id": str(goal_row[0]),
+            "guild_id": str(goal_row[1]), "started_at": int(goal_row[2] or 0),
+            "ends_at": int(goal_row[3] or 0),
+            "reward_role_id": str(goal_row[4]) if goal_row[4] else None,
+            "reward_text": goal_row[5], "active": bool(goal_row[6]),
+            "channel_id": str(goal_row[7]) if goal_row[7] else None,
+            "message_id": str(goal_row[8]) if goal_row[8] else None,
+            "status": status, "finished": status in {"completed", "expired", "cancelled"},
+            "finished_at": int(goal_row[10]) if len(goal_row) > 10 and goal_row[10] else None,
+            "created_by": str(goal_row[11]) if len(goal_row) > 11 and goal_row[11] else None,
+            "reward_granted": bool(goal_row[12]) if len(goal_row) > 12 else False,
+            "conditions": conditions,
+        }
 
     async def _handle_goals_list2(self, request: web.Request) -> web.Response:
         if not self._auth(request):
@@ -935,21 +943,23 @@ class BotIPC:
         try:
             async with self.bot.pool.acquire() as conn:
                 async with conn.cursor() as cur:
-                    if include_finished:
-                        await cur.execute("SELECT id, guild_id, started_at, ends_at, reward_role_id, reward_text, active, channel_id, msg_id FROM community_goals WHERE guild_id=%s ORDER BY started_at DESC", (guild_id,))
-                    else:
-                        await cur.execute("SELECT id, guild_id, started_at, ends_at, reward_role_id, reward_text, active, channel_id, msg_id FROM community_goals WHERE guild_id=%s AND active=TRUE ORDER BY started_at DESC", (guild_id,))
+                    where = "guild_id=%s" if include_finished else "guild_id=%s AND status NOT IN ('completed','expired','cancelled')"
+                    await cur.execute(
+                        f"SELECT id,guild_id,started_at,ends_at,reward_role_id,reward_text,active,channel_id,msg_id,status,finished_at,created_by,reward_granted FROM community_goals WHERE {where} ORDER BY started_at DESC LIMIT 100",
+                        (guild_id,),
+                    )
                     rows = await cur.fetchall() or []
                     out = []
-                    for r in rows:
-                        await cur.execute("SELECT type, target, progress FROM community_goal_conditions WHERE goal_id=%s", (int(r[0]),))
-                        conds = await cur.fetchall() or []
-                        item = await self._serialize_goal_v2(r, conds)
-                        if item:
-                            out.append(item)
+                    for row in rows:
+                        await cur.execute(
+                            "SELECT type,target,progress,announced FROM community_goal_conditions WHERE goal_id=%s ORDER BY id",
+                            (int(row[0]),),
+                        )
+                        item = await self._serialize_goal_v2(row, await cur.fetchall() or [])
+                        out.append(item)
             return web.json_response({"success": True, "goals": out}, status=200)
         except Exception:
-            logger.exception("IPC goals list failed (v2)")
+            logger.exception("IPC goals list failed")
             return web.json_response({"success": False, "code": "list_failed"}, status=500)
 
     async def _handle_goals_status2(self, request: web.Request) -> web.Response:
@@ -958,140 +968,252 @@ class BotIPC:
         data = await self._json(request)
         try:
             guild_id = int(data.get("guild_id"))
-        except Exception:
-            return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
-        try:
             async with self.bot.pool.acquire() as conn:
                 async with conn.cursor() as cur:
-                    await cur.execute("SELECT id, guild_id, started_at, ends_at, reward_role_id, reward_text, active, channel_id, msg_id FROM community_goals WHERE guild_id=%s AND active=TRUE ORDER BY started_at DESC LIMIT 1", (guild_id,))
+                    await cur.execute(
+                        "SELECT id,guild_id,started_at,ends_at,reward_role_id,reward_text,active,channel_id,msg_id,status,finished_at,created_by,reward_granted FROM community_goals WHERE guild_id=%s AND active=1 ORDER BY started_at DESC LIMIT 1",
+                        (guild_id,),
+                    )
                     row = await cur.fetchone()
                     if not row:
-                        return web.json_response({"success": True, "active_goal": None}, status=200)
-                    goal_id = int(row[0])
-                    await cur.execute("SELECT type, target, progress FROM community_goal_conditions WHERE goal_id=%s", (goal_id,))
-                    conds = await cur.fetchall() or []
-            item = await self._serialize_goal_v2(row, conds)
-            return web.json_response({"success": True, "active_goal": item}, status=200)
+                        return web.json_response({"success": True, "active_goal": None, "active": 0, "finished": 0}, status=200)
+                    await cur.execute("SELECT type,target,progress,announced FROM community_goal_conditions WHERE goal_id=%s ORDER BY id", (int(row[0]),))
+                    conditions = await cur.fetchall() or []
+            item = await self._serialize_goal_v2(row, conditions)
+            return web.json_response({"success": True, "active_goal": item, "active": 1}, status=200)
         except Exception:
-            logger.exception("IPC goals status failed (v2)")
+            logger.exception("IPC goals status failed")
             return web.json_response({"success": False, "code": "status_failed"}, status=500)
 
     async def _handle_goals_create2(self, request: web.Request) -> web.Response:
         if not self._auth(request):
             return web.json_response({"success": False, "code": "unauthorized"}, status=401)
         data = await self._json(request)
+        allowed_types = {"messages", "voice_minutes", "xp", "levelups", "new_users", "ban_free", "commands_used"}
         try:
-            guild_id = int(data.get("guild_id"))
-            channel_id = int(data.get("channel_id"))
-            ends_at = int(data.get("ends_at"))
-            reward_role_id = data.get("reward_role_id")
-            reward_role_id = int(reward_role_id) if reward_role_id is not None else None
-            reward_text = (data.get("reward_text") or None)
+            guild_id = int(data.get("guild_id")); channel_id = int(data.get("channel_id")); ends_at = int(data.get("ends_at"))
+            reward_role_id = int(data["reward_role_id"]) if data.get("reward_role_id") else None
+            reward_text = str(data.get("reward_text") or "").strip() or None
             conditions = data.get("conditions") or []
-            if not isinstance(conditions, list):
+            if not isinstance(conditions, list) or not conditions:
                 raise ValueError()
+            if ends_at <= int(time.time()):
+                return web.json_response({"success": False, "code": "invalid_end_time"}, status=400)
+            valid_conds = []
+            seen = set()
+            for item in conditions:
+                typ = str(item.get("type") or "").strip()
+                target = int(item.get("target"))
+                if typ not in allowed_types or target <= 0 or typ in seen:
+                    raise ValueError()
+                seen.add(typ); valid_conds.append((typ, target))
         except Exception:
             return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+        guild = self.bot.get_guild(guild_id)
+        channel = guild.get_channel(channel_id) if guild else None
+        if guild is None:
+            return web.json_response({"success": False, "code": "guild_not_found"}, status=404)
+        if not isinstance(channel, discord.TextChannel):
+            return web.json_response({"success": False, "code": "channel_not_found"}, status=404)
+        role = guild.get_role(reward_role_id) if reward_role_id else None
+        if reward_role_id and role is None:
+            return web.json_response({"success": False, "code": "role_not_found"}, status=400)
+        message = None
+        previous_goal = None
+        previous_conditions = []
         try:
-            g = self.bot.get_guild(guild_id)
-            if g is None:
-                return web.json_response({"success": False, "code": "guild_not_found"}, status=404)
-            ch = g.get_channel(channel_id)
-            if ch is None:
-                return web.json_response({"success": False, "code": "channel_not_found"}, status=404)
-            valid_conds = []
-            for c in conditions:
-                t = (c.get("type") or "").strip()
-                try:
-                    target = int(c.get("target"))
-                except Exception:
-                    target = None
-                if t and target and target > 0:
-                    valid_conds.append((t, target))
-            if not valid_conds:
-                return web.json_response({"success": False, "code": "no_conditions"}, status=400)
-            try:
-                from cogs.goals import format_goal_embed
-                embed = format_goal_embed([(t, v, 0) for t, v in valid_conds], reward_text, ends_at, 0, len(valid_conds), reward_role=(g.get_role(reward_role_id) if reward_role_id else None))
-            except Exception:
-                desc = "\n".join([f"- {t}: {v}" for t, v in valid_conds])
-                embed = discord.Embed(title="🎯 Community Goal", description=desc)
-            msg = await ch.send(embed=embed)
-            from datetime import datetime, timezone
-            now_ts = int(datetime.now(timezone.utc).timestamp())
+            from cogs.goals import build_goal_view
             async with self.bot.pool.acquire() as conn:
                 async with conn.cursor() as cur:
-                    await cur.execute("UPDATE community_goals SET active=FALSE WHERE guild_id=%s", (guild_id,))
                     await cur.execute(
-                        "INSERT INTO community_goals (guild_id, started_at, ends_at, reward_role_id, reward_text, active, channel_id, msg_id) VALUES (%s,%s,%s,%s,%s,TRUE,%s,%s)",
-                        (guild_id, now_ts, ends_at, reward_role_id, reward_text, channel_id, msg.id)
+                        "SELECT id,guild_id,started_at,ends_at,reward_role_id,reward_text,active,channel_id,msg_id,status,reward_granted FROM community_goals WHERE guild_id=%s AND active=1 AND status='active' ORDER BY started_at DESC LIMIT 1",
+                        (guild_id,),
                     )
-                    await cur.execute("SELECT LAST_INSERT_ID()")
-                    goal_id = (await cur.fetchone())[0]
-                    for t, v in valid_conds:
-                        await cur.execute("INSERT INTO community_goal_conditions (goal_id, type, target, progress) VALUES (%s,%s,%s,0)", (goal_id, t, v))
+                    previous_goal = await cur.fetchone()
+                    if previous_goal:
+                        await cur.execute("SELECT type,target,progress FROM community_goal_conditions WHERE goal_id=%s ORDER BY id", (int(previous_goal[0]),))
+                        previous_conditions = [(r[0], int(r[1]), int(r[2] or 0)) for r in (await cur.fetchall() or [])]
+            message = await channel.send(view=build_goal_view([(t, v, 0) for t, v in valid_conds], reward_text, ends_at, role, "active", int(time.time())))
+            now = int(time.time())
+            async with self.bot.pool.acquire() as conn:
+                async with conn.cursor() as cur:
+                    await cur.execute("UPDATE community_goals SET active=0,status='paused' WHERE guild_id=%s AND active=1", (guild_id,))
+                    await cur.execute(
+                        "INSERT INTO community_goals (guild_id,started_at,ends_at,reward_role_id,reward_text,active,channel_id,msg_id,status,created_by) VALUES (%s,%s,%s,%s,%s,1,%s,%s,'active',%s)",
+                        (guild_id, now, ends_at, reward_role_id, reward_text, channel_id, message.id, int(data.get("created_by") or 0) or None),
+                    )
+                    goal_id = cur.lastrowid
+                    for typ, target in valid_conds:
+                        await cur.execute("INSERT INTO community_goal_conditions (goal_id,type,target,progress,announced) VALUES (%s,%s,%s,0,0)", (goal_id, typ, target))
                     await conn.commit()
-            return web.json_response({"success": True, "goal_id": int(goal_id), "message_id": str(msg.id), "channel_id": str(channel_id)}, status=200)
+            cog = self.bot.get_cog("CommunityGoalsCog")
+            if cog:
+                if previous_goal:
+                    await cog._edit_public_message(previous_goal, previous_conditions, "paused")
+                cog.start_goal_task(goal_id, guild_id, ends_at)
+            return web.json_response({"success": True, "goal_id": str(goal_id), "message_id": str(message.id), "channel_id": str(channel_id)}, status=200)
         except Exception:
-            logger.exception("IPC goals create failed (v2)")
+            if message:
+                try: await message.delete()
+                except Exception: pass
+            logger.exception("IPC goals create failed")
             return web.json_response({"success": False, "code": "create_failed"}, status=500)
+
+    async def _handle_goals_update2(self, request: web.Request) -> web.Response:
+        if not self._auth(request):
+            return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+        data = await self._json(request)
+        allowed_types = {"messages", "voice_minutes", "xp", "levelups", "new_users", "ban_free", "commands_used"}
+        try:
+            guild_id = int(data.get("guild_id")); goal_id = int(data.get("goal_id"))
+            channel_id = int(data.get("channel_id")); ends_at = int(data.get("ends_at"))
+            reward_role_id = int(data["reward_role_id"]) if data.get("reward_role_id") else None
+            reward_text = str(data.get("reward_text") or "").strip() or None
+            conditions = data.get("conditions") or []
+            if ends_at <= int(time.time()) or not isinstance(conditions, list) or not conditions:
+                raise ValueError()
+            valid_conds=[]; seen=set()
+            for item in conditions:
+                typ=str(item.get("type") or "").strip(); target=int(item.get("target"))
+                if typ not in allowed_types or target <= 0 or typ in seen: raise ValueError()
+                seen.add(typ); valid_conds.append((typ,target))
+        except Exception:
+            return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+        guild = self.bot.get_guild(guild_id)
+        channel = guild.get_channel(channel_id) if guild else None
+        if guild is None or not isinstance(channel, discord.TextChannel):
+            return web.json_response({"success": False, "code": "channel_not_found"}, status=404)
+        role = guild.get_role(reward_role_id) if reward_role_id else None
+        if reward_role_id and role is None:
+            return web.json_response({"success": False, "code": "role_not_found"}, status=400)
+        try:
+            async with self.bot.pool.acquire() as conn:
+                async with conn.cursor() as cur:
+                    await cur.execute("SELECT guild_id,channel_id,msg_id,active,status,started_at FROM community_goals WHERE id=%s", (goal_id,))
+                    old = await cur.fetchone()
+                    if not old or int(old[0]) != guild_id: return web.json_response({"success":False,"code":"not_found"},status=404)
+                    if old[4] in ("completed","expired","cancelled"): return web.json_response({"success":False,"code":"already_finished"},status=409)
+                    await cur.execute("SELECT type,target,progress FROM community_goal_conditions WHERE goal_id=%s", (goal_id,))
+                    old_conditions = {str(r[0]): int(r[2] or 0) for r in (await cur.fetchall() or [])}
+            from cogs.goals import build_goal_view
+            current = [(t, v, min(v, old_conditions.get(t, 0))) for t, v in valid_conds]
+            view = build_goal_view(current, reward_text, ends_at, role, str(old[4]), int(old[5] or 0))
+            new_message = None
+            if int(old[1] or 0) != channel_id or int(old[2] or 0) == 0:
+                new_message = await channel.send(view=view)
+            else:
+                old_channel = guild.get_channel(int(old[1]))
+                if old_channel:
+                    try:
+                        old_message = await old_channel.fetch_message(int(old[2]))
+                        await old_message.edit(content=None, embeds=[], view=view)
+                    except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                        new_message = await channel.send(view=view)
+                else:
+                    new_message = await channel.send(view=view)
+            async with self.bot.pool.acquire() as conn:
+                async with conn.cursor() as cur:
+                    await cur.execute(
+                        "UPDATE community_goals SET channel_id=%s,msg_id=%s,ends_at=%s,reward_role_id=%s,reward_text=%s WHERE id=%s AND guild_id=%s",
+                        (channel_id, new_message.id if new_message else int(old[2]), ends_at, reward_role_id, reward_text, goal_id, guild_id),
+                    )
+                    await cur.execute("DELETE FROM community_goal_conditions WHERE goal_id=%s", (goal_id,))
+                    for typ, target in valid_conds:
+                        await cur.execute("INSERT INTO community_goal_conditions (goal_id,type,target,progress,announced) VALUES (%s,%s,%s,%s,%s)", (goal_id, typ, target, min(target, old_conditions.get(typ,0)), 1 if old_conditions.get(typ,0) >= target else 0))
+                    await conn.commit()
+            if new_message and old[1] and old[2]:
+                try:
+                    old_channel=guild.get_channel(int(old[1])); old_message=await old_channel.fetch_message(int(old[2])) if old_channel else None
+                    if old_message: await old_message.delete()
+                except Exception: pass
+            cog=self.bot.get_cog("CommunityGoalsCog")
+            if cog and bool(old[3]): cog.start_goal_task(goal_id,guild_id,ends_at)
+            return web.json_response({"success":True,"goal_id":str(goal_id)},status=200)
+        except Exception:
+            logger.exception("IPC goals update failed")
+            return web.json_response({"success":False,"code":"update_failed"},status=500)
 
     async def _handle_goals_delete2(self, request: web.Request) -> web.Response:
         if not self._auth(request):
             return web.json_response({"success": False, "code": "unauthorized"}, status=401)
         data = await self._json(request)
         try:
-            guild_id = int(data.get("guild_id"))
-            goal_id = int(data.get("goal_id"))
+            guild_id = int(data.get("guild_id")); goal_id = int(data.get("goal_id"))
         except Exception:
             return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
         try:
             async with self.bot.pool.acquire() as conn:
                 async with conn.cursor() as cur:
-                    await cur.execute("SELECT guild_id, channel_id, msg_id FROM community_goals WHERE id=%s", (goal_id,))
-                    row = await cur.fetchone()
-                    if not row or int(row[0]) != guild_id:
-                        return web.json_response({"success": False, "code": "not_found"}, status=404)
-                    channel_id = int(row[1] or 0)
-                    msg_id = int(row[2] or 0)
-                    await cur.execute("DELETE FROM community_goal_conditions WHERE goal_id=%s", (goal_id,))
-                    await cur.execute("DELETE FROM community_goals WHERE id=%s", (goal_id,))
+                    await cur.execute("SELECT guild_id,channel_id,msg_id FROM community_goals WHERE id=%s", (goal_id,))
+                    row=await cur.fetchone()
+                    if not row or int(row[0]) != guild_id: return web.json_response({"success":False,"code":"not_found"},status=404)
+                    await cur.execute("DELETE FROM community_goals WHERE id=%s AND guild_id=%s", (goal_id,guild_id))
                     await conn.commit()
-            g = self.bot.get_guild(guild_id)
-            if g and channel_id and msg_id:
-                ch = g.get_channel(channel_id)
+            task=(self.bot.get_cog("CommunityGoalsCog").goal_tasks.get(goal_id) if self.bot.get_cog("CommunityGoalsCog") else None)
+            if task and not task.done(): task.cancel()
+            guild=self.bot.get_guild(guild_id)
+            if guild and row[1] and row[2]:
+                channel=guild.get_channel(int(row[1]))
                 try:
-                    if ch:
-                        m = await ch.fetch_message(msg_id)
-                        await m.delete()
-                except Exception:
-                    pass
-            return web.json_response({"success": True, "deleted": 1}, status=200)
+                    message=await channel.fetch_message(int(row[2])) if channel else None
+                    if message: await message.delete()
+                except (discord.NotFound,discord.Forbidden,discord.HTTPException): pass
+            return web.json_response({"success":True,"deleted":1},status=200)
         except Exception:
-            logger.exception("IPC goals delete failed (v2)")
-            return web.json_response({"success": False, "code": "delete_failed"}, status=500)
+            logger.exception("IPC goals delete failed")
+            return web.json_response({"success":False,"code":"delete_failed"},status=500)
 
     async def _handle_goals_activate2(self, request: web.Request) -> web.Response:
         if not self._auth(request):
             return web.json_response({"success": False, "code": "unauthorized"}, status=401)
-        data = await self._json(request)
+        data=await self._json(request)
         try:
-            guild_id = int(data.get("guild_id"))
-            goal_id = int(data.get("goal_id"))
-            active = bool(data.get("active", True))
+            guild_id=int(data.get("guild_id")); goal_id=int(data.get("goal_id")); active=bool(data.get("active",True))
         except Exception:
-            return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+            return web.json_response({"success":False,"code":"invalid_payload"},status=400)
         try:
             async with self.bot.pool.acquire() as conn:
                 async with conn.cursor() as cur:
+                    await cur.execute("SELECT ends_at,status FROM community_goals WHERE id=%s AND guild_id=%s",(goal_id,guild_id))
+                    row=await cur.fetchone()
+                    if not row: return web.json_response({"success":False,"code":"not_found"},status=404)
+                    if row[1] in ("completed","expired","cancelled"): return web.json_response({"success":False,"code":"already_finished"},status=409)
                     if active:
-                        await cur.execute("UPDATE community_goals SET active=FALSE WHERE guild_id=%s", (guild_id,))
-                    await cur.execute("UPDATE community_goals SET active=%s WHERE id=%s AND guild_id=%s", (True if active else False, goal_id, guild_id))
+                        await cur.execute("UPDATE community_goals SET active=0,status='paused' WHERE guild_id=%s AND active=1",(guild_id,))
+                    await cur.execute("UPDATE community_goals SET active=%s,status=%s WHERE id=%s AND guild_id=%s",(1 if active else 0,"active" if active else "paused",goal_id,guild_id))
                     await conn.commit()
-            return web.json_response({"success": True, "active": bool(active)}, status=200)
+            cog=self.bot.get_cog("CommunityGoalsCog")
+            if cog:
+                if active: cog.start_goal_task(goal_id,guild_id,int(row[0]))
+                else:
+                    task=cog.goal_tasks.get(goal_id)
+                    if task and not task.done(): task.cancel()
+                goal, rows=await cog._get_goal_snapshot(goal_id)
+                if goal:
+                    conditions,_=await cog._current_conditions(goal,rows)
+                    await cog._edit_public_message(goal,conditions,"active" if active else "paused")
+            return web.json_response({"success":True,"active":active,"status":"active" if active else "paused"},status=200)
         except Exception:
-            logger.exception("IPC goals activate failed (v2)")
-            return web.json_response({"success": False, "code": "activate_failed"}, status=500)
+            logger.exception("IPC goals activate failed")
+            return web.json_response({"success":False,"code":"activate_failed"},status=500)
+
+    async def _handle_goals_finish2(self, request: web.Request) -> web.Response:
+        if not self._auth(request):
+            return web.json_response({"success":False,"code":"unauthorized"},status=401)
+        data=await self._json(request)
+        try: guild_id=int(data.get("guild_id")); goal_id=int(data.get("goal_id"))
+        except Exception: return web.json_response({"success":False,"code":"invalid_payload"},status=400)
+        cog=self.bot.get_cog("CommunityGoalsCog")
+        try:
+            goal,_=await cog._get_goal_snapshot(goal_id) if cog else (None,[])
+            if not goal or int(goal[1]) != guild_id: return web.json_response({"success":False,"code":"not_found"},status=404)
+            await cog._finalize_goal(goal_id,"cancelled")
+            task=cog.goal_tasks.get(goal_id)
+            if task and not task.done(): task.cancel()
+            return web.json_response({"success":True,"status":"cancelled"},status=200)
+        except Exception:
+            logger.exception("IPC goals finish failed")
+            return web.json_response({"success":False,"code":"finish_failed"},status=500)
 
     # =============================
     #            Counting v2

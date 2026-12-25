@@ -81,6 +81,73 @@ def format_goal_embed(conds, reward_text, ends_at_ts, finished, total, reward_ro
         embed.add_field(name="🎁 Belohnung", value=val, inline=False)
     return embed
 
+
+class GoalPublicView(discord.ui.LayoutView):
+    """Public, persistent Components V2 presentation for a community goal."""
+
+    def __init__(self, conditions, reward_text, ends_at_ts, reward_role=None, status="active", started_at=None):
+        super().__init__(timeout=None)
+        self.conditions = conditions
+        self.reward_text = reward_text
+        self.ends_at_ts = int(ends_at_ts or 0)
+        self.reward_role = reward_role
+        self.status = status
+        self.started_at = started_at
+        self._build()
+
+    def _build(self):
+        labels = {
+            "active": ("🟢 LIVE", "Das Community-Ziel läuft gerade."),
+            "paused": ("🟡 PAUSIERT", "Dieses Community-Ziel wurde vorübergehend pausiert."),
+            "completed": ("🏆 GESCHAFFT", "Alle Bedingungen wurden erfolgreich erreicht."),
+            "expired": ("⏹️ BEENDET", "Die Laufzeit ist abgelaufen. Nicht alle Bedingungen wurden erreicht."),
+            "cancelled": ("⚪ ABGEBROCHEN", "Dieses Community-Ziel wurde abgebrochen."),
+        }
+        status_label, status_text = labels.get(self.status, labels["active"])
+        container = discord.ui.Container(accent_color=get_current_colour().value)
+        container.add_item(discord.ui.TextDisplay(
+            "# 🎯 COMMUNITY GOAL\n"
+            f"**{status_label}** · {status_text}\n"
+            + (f"\n⏳ **Endet:** <t:{self.ends_at_ts}:F> · <t:{self.ends_at_ts}:R>" if self.ends_at_ts else "")
+        ))
+        container.add_item(discord.ui.Separator())
+
+        percentages = []
+        condition_blocks = []
+        for typ, target, current in self.conditions:
+            icon, name = GOAL_TYPES.get(typ, ("❓", typ.replace("_", " ").title()))
+            target = max(1, int(target or 1))
+            current = max(0, min(int(current or 0), target))
+            percent = min(100.0, current / target * 100)
+            percentages.append(percent)
+            blocks = 12
+            filled = round(blocks * percent / 100)
+            bar = "▰" * filled + "▱" * (blocks - filled)
+            condition_blocks.append(f"**{icon} {name}** · `{current:,}` / `{target:,}` · **{percent:.0f}%**\n{bar}")
+        overall = sum(percentages) / len(percentages) if percentages else 0
+        container.add_item(discord.ui.TextDisplay("## 📌 Ziele & Fortschritt\n" + "\n\n".join(condition_blocks)))
+        container.add_item(discord.ui.Separator())
+        container.add_item(discord.ui.TextDisplay(
+            f"## 📊 Gesamtfortschritt\n**{overall:.1f}%** · "
+            f"{sum(1 for value in percentages if value >= 100)}/{len(percentages)} Bedingungen erfüllt"
+        ))
+
+        reward_parts = []
+        if self.reward_text:
+            reward_parts.append(str(self.reward_text)[:900])
+        if self.reward_role:
+            reward_parts.append(f"Rollenbelohnung: {self.reward_role.mention}")
+        if reward_parts:
+            container.add_item(discord.ui.Separator())
+            container.add_item(discord.ui.TextDisplay("## 🎁 Belohnung\n" + "\n".join(reward_parts)))
+        container.add_item(discord.ui.Separator())
+        container.add_item(discord.ui.TextDisplay("-# Astra · Community Goals"))
+        self.add_item(container)
+
+
+def build_goal_view(conditions, reward_text, ends_at_ts, reward_role=None, status="active", started_at=None):
+    return GoalPublicView(conditions, reward_text, ends_at_ts, reward_role, status, started_at)
+
 # --- BUTTON/MODAL FLOW IMPLEMENTATION wie gehabt ---
 
 class GoalSetupState:
@@ -312,17 +379,30 @@ class CommunityGoalsGroup(app_commands.Group):
             reward_role=reward_role
         )
 
-        goal_message = await channel.send(embed=embed)
+        previous_goal = None
+        previous_conditions = []
+        async with interaction.client.pool.acquire() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    "SELECT id,guild_id,started_at,ends_at,reward_role_id,reward_text,active,channel_id,msg_id,status,reward_granted FROM community_goals WHERE guild_id=%s AND active=1 AND status='active' ORDER BY started_at DESC LIMIT 1",
+                    (interaction.guild.id,),
+                )
+                previous_goal = await cur.fetchone()
+                if previous_goal:
+                    await cur.execute("SELECT type,target,progress FROM community_goal_conditions WHERE goal_id=%s ORDER BY id", (int(previous_goal[0]),))
+                    previous_conditions = [(r[0], int(r[1]), int(r[2] or 0)) for r in (await cur.fetchall() or [])]
+
+        goal_message = await channel.send(view=build_goal_view([(typ, val, 0) for typ, val in conds], belohnung_text, ends_ts, reward_role, "active", now_ts))
         msg_id = goal_message.id
         ziel_kanal_id = channel.id
 
         async with interaction.client.pool.acquire() as conn:
             async with conn.cursor() as cur:
-                await cur.execute("UPDATE community_goals SET active=FALSE WHERE guild_id=%s", (interaction.guild.id,))
+                await cur.execute("UPDATE community_goals SET active=FALSE,status='paused' WHERE guild_id=%s", (interaction.guild.id,))
                 await cur.execute(
-                    "INSERT INTO community_goals (guild_id, started_at, ends_at, reward_role_id, reward_text, active, channel_id, msg_id) VALUES (%s, %s, %s, %s, %s, TRUE, %s, %s)",
+                    "INSERT INTO community_goals (guild_id, started_at, ends_at, reward_role_id, reward_text, active, channel_id, msg_id, status, created_by) VALUES (%s, %s, %s, %s, %s, TRUE, %s, %s, 'active', %s)",
                     (interaction.guild.id, now_ts, ends_ts, reward_role.id if reward_role else None, belohnung_text,
-                     ziel_kanal_id, msg_id)
+                     ziel_kanal_id, msg_id, interaction.user.id)
                 )
                 if hasattr(cur, "lastrowid"):
                     goal_id = cur.lastrowid
@@ -337,11 +417,11 @@ class CommunityGoalsGroup(app_commands.Group):
                 await conn.commit()
 
         # Starte Task für Auto-Update!
-        interaction.client.loop.create_task(
-            interaction.client.get_cog("CommunityGoalsCog").goal_auto_update_task(
-                goal_id, interaction.guild.id, ends_ts, reward_role.id if reward_role else None
-            )
-        )
+        cog = interaction.client.get_cog("CommunityGoalsCog")
+        if cog:
+            if previous_goal:
+                await cog._edit_public_message(previous_goal, previous_conditions, "paused")
+            cog.start_goal_task(goal_id, interaction.guild.id, ends_ts)
 
         try:
             await interaction.response.send_message(
@@ -353,43 +433,29 @@ class CommunityGoalsGroup(app_commands.Group):
     @app_commands.command(name="status", description="Zeigt das aktuelle Communityziel und den Fortschritt.")
     @app_commands.checks.has_permissions(manage_events=True)
     async def status(self, interaction: discord.Interaction):
-        async with self.cog.bot.pool.acquire() as conn:
+        cog = self.cog
+        async with cog.bot.pool.acquire() as conn:
             async with conn.cursor() as cur:
                 await cur.execute(
-                    "SELECT id, reward_role_id, reward_text, ends_at FROM community_goals WHERE guild_id=%s AND active=TRUE LIMIT 1",
-                    (interaction.guild.id,)
+                    "SELECT id,guild_id,started_at,ends_at,reward_role_id,reward_text,active,channel_id,msg_id,status,reward_granted "
+                    "FROM community_goals WHERE guild_id=%s AND active=1 AND status='active' LIMIT 1",
+                    (interaction.guild.id,),
                 )
                 goal = await cur.fetchone()
                 if not goal:
-                    embed = discord.Embed(
-                        title="🚫 Kein aktives Community Goal",
-                        description="Momentan läuft kein Ziel. Erstelle eines mit /communitygoals erstellen.",
-                        color=discord.Color.red()
-                    )
-                    await interaction.response.send_message(embed=embed, ephemeral=True)
+                    await interaction.response.send_message("Aktuell läuft kein Community Goal.", ephemeral=True)
                     return
-                goal_id, reward_role_id, reward_text, ends_at_ts = goal
-                reward_role = interaction.guild.get_role(reward_role_id) if reward_role_id else None
-
-                await cur.execute("SELECT type, target, progress FROM community_goal_conditions WHERE goal_id=%s", (goal_id,))
-                conds_db = await cur.fetchall()
-
-                conds = []
-                finished = 0
-                for typ, target, progress in conds_db:
-                    value = min(progress, target)
-                    if typ == "xp":
-                        await cur.execute("SELECT SUM(user_xp) FROM levelsystem WHERE guild_id=%s", (interaction.guild.id,))
-                        sum_xp = await cur.fetchone()
-                        value = min(sum_xp[0] or 0, target)
-                    elif typ == "new_users":
-                        value = min(interaction.guild.member_count, target)
-                    if value >= target:
-                        finished += 1
-                    conds.append((typ, target, value))
-
-                embed = format_goal_embed(conds, reward_text, ends_at_ts, finished, len(conds), reward_role, status=None)
-                await interaction.response.send_message(embed=embed, ephemeral=True)
+                await cur.execute(
+                    "SELECT type,target,progress,announced FROM community_goal_conditions WHERE goal_id=%s ORDER BY id",
+                    (int(goal[0]),),
+                )
+                rows = await cur.fetchall()
+        conditions, _ = await cog._current_conditions(goal, rows)
+        role = interaction.guild.get_role(int(goal[4])) if goal[4] else None
+        await interaction.response.send_message(
+            view=build_goal_view(conditions, goal[5], int(goal[3]), role, "active", int(goal[2] or 0)),
+            ephemeral=True,
+        )
 
 # ---- CommunityGoalsCog wie gehabt, aber jetzt mit automatischem Embed-Update ----
 
@@ -398,108 +464,194 @@ class CommunityGoalsCog(commands.Cog):
         self.bot = bot
         self.voice_time = {}
         self.goal_tasks_started = False
-        bot.loop.create_task(self.schedule_goal_end_tasks())
+        self.goal_tasks = {}
+        self.goal_locks = {}
 
-    async def announce_and_check_goal(self, guild_id):
+    async def ensure_schema(self):
+        """Idempotent compatibility migration for installations with the legacy schema."""
+        statements = [
+            "ALTER TABLE community_goals ADD COLUMN channel_id BIGINT NULL",
+            "ALTER TABLE community_goals ADD COLUMN msg_id BIGINT NULL",
+            "ALTER TABLE community_goals ADD COLUMN status VARCHAR(16) NOT NULL DEFAULT 'active'",
+            "ALTER TABLE community_goals ADD COLUMN finished_at BIGINT NULL",
+            "ALTER TABLE community_goals ADD COLUMN created_by BIGINT NULL",
+            "ALTER TABLE community_goals ADD COLUMN reward_granted TINYINT(1) NOT NULL DEFAULT 0",
+            "ALTER TABLE community_goal_conditions ADD COLUMN announced TINYINT(1) NOT NULL DEFAULT 0",
+            "CREATE INDEX idx_community_goals_guild_status ON community_goals (guild_id,status,active,started_at)",
+            "CREATE INDEX idx_community_goal_conditions_goal_type ON community_goal_conditions (goal_id,type)",
+        ]
+        async with self.bot.pool.acquire() as conn:
+            async with conn.cursor() as cur:
+                for statement in statements:
+                    try:
+                        await cur.execute(statement)
+                    except Exception as exc:
+                        # Duplicate-column errors mean the migration already ran.
+                        if getattr(exc, "args", [None])[0] not in {1060, 1061}:
+                            raise
+                await cur.execute("UPDATE community_goals SET status=CASE WHEN active=1 THEN 'active' ELSE 'paused' END WHERE finished_at IS NULL AND (status IS NULL OR status='' OR status='active')")
+                await conn.commit()
+
+    def _lock_for(self, guild_id):
+        return self.goal_locks.setdefault(int(guild_id), asyncio.Lock())
+
+    def start_goal_task(self, goal_id, guild_id, ends_at_ts):
+        old = self.goal_tasks.get(int(goal_id))
+        if old and not old.done():
+            old.cancel()
+        task = self.bot.loop.create_task(self.goal_auto_update_task(int(goal_id), int(guild_id), int(ends_at_ts)))
+        self.goal_tasks[int(goal_id)] = task
+        return task
+
+    async def _get_goal_snapshot(self, goal_id):
         async with self.bot.pool.acquire() as conn:
             async with conn.cursor() as cur:
                 await cur.execute(
-                    "SELECT id, channel_id, msg_id, reward_role_id, reward_text, ends_at FROM community_goals WHERE guild_id=%s AND active=TRUE LIMIT 1",
-                    (guild_id,)
+                    "SELECT id,guild_id,started_at,ends_at,reward_role_id,reward_text,active,channel_id,msg_id,status,reward_granted "
+                    "FROM community_goals WHERE id=%s LIMIT 1", (goal_id,)
                 )
                 goal = await cur.fetchone()
                 if not goal:
-                    return
-                goal_id, channel_id, msg_id, reward_role_id, reward_text, ends_at_ts = goal
-                guild = self.bot.get_guild(guild_id)
-                reward_role = guild.get_role(reward_role_id) if reward_role_id else None
-                channel = guild.get_channel(channel_id) if guild else None
-                if not channel:
-                    return
-                try:
-                    msg = await channel.fetch_message(msg_id)
-                except Exception:
-                    return
-
-                # Nachricht-IDs für spätere Löschung speichern (RAM-Safe)
-                if not hasattr(self, "announce_message_ids"):
-                    self.announce_message_ids = {}
-                ids = self.announce_message_ids.setdefault(goal_id, [])
-
-                # Ziele prüfen
+                    return None, []
                 await cur.execute(
-                    "SELECT type, target, progress, announced FROM community_goal_conditions WHERE goal_id=%s",
+                    "SELECT type,target,progress,announced FROM community_goal_conditions WHERE goal_id=%s ORDER BY id",
                     (goal_id,)
                 )
-                conds_db = await cur.fetchall()
-                conds = []
-                finished = 0
-                announce_types = []
-                for typ, target, progress, announced in conds_db:
-                    value = min(progress, target)
+                return goal, await cur.fetchall()
+
+    async def _current_conditions(self, goal, rows):
+        goal_id, guild_id, started_at = int(goal[0]), int(goal[1]), int(goal[2] or 0)
+        now = int(time.time())
+        guild = self.bot.get_guild(guild_id)
+        output = []
+        newly_completed = []
+        async with self.bot.pool.acquire() as conn:
+            async with conn.cursor() as cur:
+                for typ, target, progress, announced in rows:
+                    target = int(target or 0)
+                    value = int(progress or 0)
                     if typ == "xp":
-                        await cur.execute("SELECT SUM(user_xp) FROM levelsystem WHERE guild_id=%s", (guild_id,))
-                        sum_xp = await cur.fetchone()
-                        value = min(sum_xp[0] or 0, target)
-                    elif typ == "new_users":
-                        value = min(guild.member_count, target) if guild else 0
-                    if value >= target:
-                        finished += 1
-                    conds.append((typ, target, value))
-                    if value >= target and not announced:
-                        announce_types.append(typ)
+                        await cur.execute("SELECT COALESCE(SUM(user_xp),0) FROM level_users WHERE guild_id=%s", (guild_id,))
+                        value = int((await cur.fetchone())[0] or 0)
+                    elif typ == "ban_free":
+                        await cur.execute(
+                            "SELECT MAX(UNIX_TIMESTAMP(time)) FROM goal_bans WHERE guild_id=%s AND time >= FROM_UNIXTIME(%s)",
+                            (guild_id, started_at),
+                        )
+                        last_ban = (await cur.fetchone())[0]
+                        reference = max(started_at, int(last_ban or started_at))
+                        value = max(0, (now - reference) // 86400)
+                    value = min(max(0, value), target)
+                    if typ in {"xp", "ban_free"}:
+                        await cur.execute(
+                            "UPDATE community_goal_conditions SET progress=%s WHERE goal_id=%s AND type=%s",
+                            (value, goal_id, typ),
+                        )
+                    output.append((typ, target, value))
+                    if target > 0 and value >= target and not bool(announced):
+                        newly_completed.append(typ)
+        return output, newly_completed
 
-                # Einzeln erfüllte Ziele ansagen
-                for typ in announce_types:
-                    icon, name = GOAL_TYPES.get(typ, ("???", "❓"))
-                    announce_msg = await channel.send(f"🎉 Das Ziel **{icon} {name}** wurde erfüllt!")
-                    ids.append(announce_msg.id)
+    async def _edit_public_message(self, goal, conditions, status):
+        guild_id, channel_id, message_id = int(goal[1]), int(goal[7] or 0), int(goal[8] or 0)
+        guild = self.bot.get_guild(guild_id)
+        if not guild or not channel_id or not message_id:
+            return
+        channel = guild.get_channel(channel_id)
+        if channel is None:
+            try:
+                channel = await guild.fetch_channel(channel_id)
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                return
+        try:
+            message = await channel.fetch_message(message_id)
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            return
+        role_id = int(goal[4]) if goal[4] else None
+        role = guild.get_role(role_id) if role_id else None
+        view = build_goal_view(conditions, goal[5], int(goal[3]), role, status, int(goal[2] or 0))
+        try:
+            await message.edit(content=None, embeds=[], view=view)
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            logger = logging.getLogger("Astra.CommunityGoals")
+            logger.exception("Community Goal message %s could not be updated", message_id)
+
+    async def announce_and_check_goal(self, guild_id):
+        async with self._lock_for(guild_id):
+            async with self.bot.pool.acquire() as conn:
+                async with conn.cursor() as cur:
                     await cur.execute(
-                        "UPDATE community_goal_conditions SET announced=TRUE WHERE goal_id=%s AND type=%s",
-                        (goal_id, typ)
+                        "SELECT id,guild_id,started_at,ends_at,reward_role_id,reward_text,active,channel_id,msg_id,status,reward_granted "
+                        "FROM community_goals WHERE guild_id=%s AND active=1 AND status='active' ORDER BY started_at DESC LIMIT 1",
+                        (guild_id,),
                     )
+                    goal = await cur.fetchone()
+                    if not goal:
+                        return
+                    await cur.execute(
+                        "SELECT type,target,progress,announced FROM community_goal_conditions WHERE goal_id=%s ORDER BY id",
+                        (int(goal[0]),),
+                    )
+                    rows = await cur.fetchall()
+            conditions, newly_completed = await self._current_conditions(goal, rows)
+            for typ in newly_completed:
+                async with self.bot.pool.acquire() as conn:
+                    async with conn.cursor() as cur:
+                        await cur.execute(
+                            "UPDATE community_goal_conditions SET announced=1 WHERE goal_id=%s AND type=%s AND announced=0",
+                            (int(goal[0]), typ),
+                        )
+                        await conn.commit()
+                guild = self.bot.get_guild(int(guild_id))
+                channel = guild.get_channel(int(goal[7])) if guild and goal[7] else None
+                if channel:
+                    icon, name = GOAL_TYPES.get(typ, ("🎯", typ))
+                    notice = discord.ui.LayoutView(timeout=None)
+                    box = discord.ui.Container(accent_color=get_current_colour().value)
+                    box.add_item(discord.ui.TextDisplay(f"# 🎉 Community-Ziel erreicht\n**{icon} {name}** wurde erfolgreich abgeschlossen!"))
+                    notice.add_item(box)
+                    try:
+                        await channel.send(view=notice)
+                    except (discord.Forbidden, discord.HTTPException):
+                        pass
+            all_done = bool(conditions) and all(value >= target for _, target, value in conditions)
+            if all_done:
+                await self._finalize_goal(int(goal[0]), "completed", conditions)
+                return
+            await self._edit_public_message(goal, conditions, "active")
+
+    async def _finalize_goal(self, goal_id, status, conditions=None):
+        goal, rows = await self._get_goal_snapshot(goal_id)
+        if not goal or str(goal[9] or "active") in {"completed", "expired", "cancelled"}:
+            return
+        if conditions is None:
+            conditions, _ = await self._current_conditions(goal, rows)
+        guild_id = int(goal[1])
+        async with self.bot.pool.acquire() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    "UPDATE community_goals SET active=0,status=%s,finished_at=%s WHERE id=%s AND status IN ('active','paused')",
+                    (status, int(time.time()), goal_id),
+                )
                 await conn.commit()
-
-                # Prüfen ob ALLE fertig
-                all_done = finished == len(conds) and finished > 0
-                if all_done:
-                    # Alte Einzel-Nachrichten löschen!
-                    for mid in ids:
-                        try:
-                            del_msg = await channel.fetch_message(mid)
-                            await del_msg.delete()
-                        except Exception:
-                            pass
-                    self.announce_message_ids[goal_id] = []
-
-                    # Gesamterfolg-Message schicken
-                    done_msg = await channel.send("🎊 **Alle Community-Ziele wurden erreicht! Glückwunsch an alle!** 🎊")
-
-                    # Rolle verteilen
-                    if reward_role:
-                        for member in guild.members:
-                            try:
-                                await member.add_roles(reward_role, reason="Community Goal abgeschlossen")
-                            except Exception:
-                                pass
-
-                    # Embed aktualisieren
-                    embed = format_goal_embed(
-                        conds, reward_text, ends_at_ts, finished, len(conds), reward_role,
-                        status="🏁 Community Goal **GESCHAFFT!**"
-                    )
-                    embed.description = "Alle Ziele wurden erreicht! 🎉"
+        goal = list(goal)
+        goal[6] = 0
+        goal[9] = status
+        guild = self.bot.get_guild(guild_id)
+        if status == "completed" and not bool(goal[10]) and guild and goal[4]:
+            role = guild.get_role(int(goal[4]))
+            if role:
+                for member in list(guild.members):
                     try:
-                        await msg.edit(embed=embed)
-                    except Exception:
-                        pass
-                else:
-                    # Nur Embed updaten, falls nicht alles fertig
-                    embed = format_goal_embed(conds, reward_text, ends_at_ts, finished, len(conds), reward_role)
-                    try:
-                        await msg.edit(embed=embed)
-                    except Exception:
-                        pass
+                        if role not in member.roles:
+                            await member.add_roles(role, reason="Community Goal erfolgreich abgeschlossen")
+                    except (discord.Forbidden, discord.HTTPException):
+                        continue
+            async with self.bot.pool.acquire() as conn:
+                async with conn.cursor() as cur:
+                    await cur.execute("UPDATE community_goals SET reward_granted=1 WHERE id=%s", (goal_id,))
+                    await conn.commit()
+        await self._edit_public_message(tuple(goal), conditions, status)
 
     async def schedule_goal_end_tasks(self):
         await self.bot.wait_until_ready()
@@ -509,95 +661,40 @@ class CommunityGoalsCog(commands.Cog):
         async with self.bot.pool.acquire() as conn:
             async with conn.cursor() as cur:
                 await cur.execute(
-                    "SELECT id, guild_id, ends_at, reward_role_id FROM community_goals WHERE active=TRUE AND ends_at > %s",
-                    (int(time.time()),)
+                    "SELECT id,guild_id,ends_at FROM community_goals WHERE active=1 AND status='active'"
                 )
-                entries = await cur.fetchall()
-                for goal_id, guild_id, ends_at, reward_role_id in entries:
-                    self.bot.loop.create_task(self.goal_auto_update_task(goal_id, guild_id, ends_at, reward_role_id))
+                rows = await cur.fetchall() or []
+        for goal_id, guild_id, ends_at in rows:
+            self.start_goal_task(goal_id, guild_id, ends_at)
 
     async def goal_auto_update_task(self, goal_id, guild_id, ends_at_ts, reward_role_id=None):
         try:
-            now_ts = int(time.time())
-            if ends_at_ts < now_ts:
-                ends_at_ts = now_ts
-
-            async with self.bot.pool.acquire() as conn:
-                async with conn.cursor() as cur:
-                    await cur.execute("SELECT channel_id, msg_id, reward_text FROM community_goals WHERE id=%s", (goal_id,))
-                    res = await cur.fetchone()
-                    if not res:
-                        return
-                    channel_id, msg_id, reward_text = res
-
-                    guild = self.bot.get_guild(guild_id)
-                    channel = None
-                    msg = None
-                    if guild:
-                        channel = guild.get_channel(channel_id)
-                        if channel is None:
-                            try:
-                                channel = await guild.fetch_channel(channel_id)
-                            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-                                channel = None
-
-                        if channel and isinstance(channel, discord.TextChannel):
-                            try:
-                                msg = await channel.fetch_message(msg_id)
-                            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-                                msg = None
-
-                    reward_role = guild.get_role(reward_role_id) if reward_role_id and guild else None
-
-                    # Warten bis Zeit vorbei ist!
-                    while True:
-                        time_left = ends_at_ts - int(time.time())
-                        if time_left > 0:
-                            await asyncio.sleep(min(60, time_left))  # jede Minute checken
-                            continue
-
-                        # ENDE ERREICHT: Aber prüfe, ob das Ziel schon geschafft ist!
-                        await cur.execute("SELECT type, target, progress FROM community_goal_conditions WHERE goal_id=%s",
-                                          (goal_id,))
-                        conds_db = await cur.fetchall()
-                        finished = sum(1 for typ, target, progress in conds_db if progress >= target)
-                        conds = [(typ, target, progress) for typ, target, progress in conds_db]
-
-                        all_done = finished == len(conds) and finished > 0
-
-                        if all_done:
-                            status = "🏁 Community Goal **GESCHAFFT!**"
-                            desc = "Alle Ziele wurden erreicht! 🎉"
-                            # Rollenverteilen, falls noch nicht geschehen:
-                            if reward_role and guild:
-                                for member in guild.members:
-                                    try:
-                                        await member.add_roles(reward_role, reason="Community Goal abgeschlossen")
-                                    except (discord.Forbidden, discord.HTTPException):
-                                        pass
-                        else:
-                            status = "⏹️ Community Goal beendet"
-                            desc = f"Nicht alle Ziele wurden erreicht! **{finished}/{len(conds)}**"
-
-                        final_embed = format_goal_embed(
-                            conds, reward_text, ends_at_ts, finished, len(conds), reward_role, status=status
+            while True:
+                async with self.bot.pool.acquire() as conn:
+                    async with conn.cursor() as cur:
+                        await cur.execute(
+                            "SELECT active,status,ends_at FROM community_goals WHERE id=%s AND guild_id=%s LIMIT 1",
+                            (goal_id, guild_id),
                         )
-                        final_embed.description = desc
-                        if msg:
-                            try:
-                                await msg.edit(embed=final_embed)
-                            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-                                pass
-
-                        await cur.execute("UPDATE community_goals SET active=FALSE WHERE id=%s", (goal_id,))
-                        await cur.execute("DELETE FROM community_goal_conditions WHERE goal_id=%s", (goal_id,))
-                        await cur.execute("DELETE FROM community_goals WHERE id=%s", (goal_id,))
-                        await conn.commit()
-                        break
+                        row = await cur.fetchone()
+                if not row or not bool(row[0]) or row[1] != "active":
+                    return
+                remaining = int(row[2]) - int(time.time())
+                if remaining > 0:
+                    await self.announce_and_check_goal(guild_id)
+                    await asyncio.sleep(min(60, remaining))
+                    continue
+                goal, rows = await self._get_goal_snapshot(goal_id)
+                if not goal:
+                    return
+                conditions, _ = await self._current_conditions(goal, rows)
+                all_done = bool(conditions) and all(value >= target for _, target, value in conditions)
+                await self._finalize_goal(goal_id, "completed" if all_done else "expired", conditions)
+                return
         except asyncio.CancelledError:
             raise
-        except Exception as e:
-            logging.exception(f"[Goals] Fehler im goal_auto_update_task für Goal {goal_id} (Guild {guild_id}): {e}")
+        except Exception:
+            logging.exception("[Goals] Fehler im goal_auto_update_task für Goal %s (Guild %s)", goal_id, guild_id)
 
     async def check_ban_in_period(self, guild_id, started_at: datetime, ends_at: datetime) -> bool:
         async with self.bot.pool.acquire() as conn:
@@ -758,6 +855,28 @@ class CommunityGoalsCog(commands.Cog):
                             await conn.commit()
                             await self.announce_and_check_goal(member.guild.id)  # <- NEU!
 
+    @commands.Cog.listener()
+    async def on_member_ban(self, guild: discord.Guild, user: discord.User):
+        async with self.bot.pool.acquire() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    "SELECT id FROM community_goals WHERE guild_id=%s AND active=1 AND status='active' LIMIT 1",
+                    (guild.id,),
+                )
+                goal = await cur.fetchone()
+                if not goal:
+                    return
+                await cur.execute(
+                    "INSERT INTO goal_bans (guild_id,user_id,mod_id,time) VALUES (%s,%s,NULL,UTC_TIMESTAMP())",
+                    (guild.id, user.id),
+                )
+                await cur.execute(
+                    "UPDATE community_goal_conditions SET progress=0,announced=0 WHERE goal_id=%s AND type='ban_free'",
+                    (int(goal[0]),),
+                )
+                await conn.commit()
+        await self.announce_and_check_goal(guild.id)
+
     async def count_levelup(self, guild_id):
         async with self.bot.pool.acquire() as conn:
             async with conn.cursor() as cur:
@@ -791,5 +910,7 @@ class CommunityGoalsCog(commands.Cog):
 
 async def setup(bot):
     cog = CommunityGoalsCog(bot)
+    await cog.ensure_schema()
     await bot.add_cog(cog)
     bot.tree.add_command(CommunityGoalsGroup(cog))
+    bot.loop.create_task(cog.schedule_goal_end_tasks())
