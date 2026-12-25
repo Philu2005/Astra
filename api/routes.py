@@ -73,6 +73,35 @@ from api.message_services import (
 
 logger = logging.getLogger("astra.api.routes")
 
+
+def _parse_unix_timestamp(value) -> int:
+    """Akzeptiert Unix-Sekunden oder ISO-8601-Datumswerte und liefert Unix-Sekunden."""
+    if value is None or isinstance(value, bool):
+        raise ValueError("Missing or invalid timestamp")
+
+    if isinstance(value, (int, float)):
+        timestamp = int(value)
+    else:
+        raw = str(value).strip()
+        if not raw:
+            raise ValueError("Empty timestamp")
+
+        # Bereits als Unix-Zeitstempel übergeben
+        try:
+            timestamp = int(raw)
+        except ValueError:
+            # ISO-8601, z. B. 2026-12-26T18:00:00.000Z
+            iso_value = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
+            parsed = datetime.fromisoformat(iso_value)
+            # Naive Werte werden deterministisch als UTC interpretiert.
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            timestamp = int(parsed.timestamp())
+
+    if timestamp <= 0:
+        raise ValueError("Timestamp must be positive")
+    return timestamp
+
 # Interner Zustand für Heartbeat-Logging (Zustandswechsel/Rate-Limit)
 _last_ready_state: bool | None = None
 _last_ready_reason: str | None = None
@@ -5464,7 +5493,7 @@ def create_giveaway(guild_id: int):
         prize = (payload.get("prize") or "").strip()
         winners = int(payload.get("winners") or 1)
         duration_seconds = int(payload.get("duration_seconds") or 0)
-        ends_at = int(payload.get("ends_at") or 0)
+        ends_at = _parse_unix_timestamp(payload.get("ends_at"))
         role_name = (payload.get("role_name") or None)
         level = payload.get("level")
         level = int(level) if level is not None else None
@@ -6360,7 +6389,7 @@ def create_goal(guild_id: int):
     payload = request.get_json(silent=True) or {}
     try:
         channel_id = int(payload.get("channel_id"))
-        ends_at = int(payload.get("ends_at"))
+        ends_at = _parse_unix_timestamp(payload.get("ends_at"))
         reward_role_id = payload.get("reward_role_id")
         reward_role_id = int(reward_role_id) if reward_role_id is not None else None
         reward_text = (payload.get("reward_text") or None)
