@@ -82,8 +82,46 @@ def format_goal_embed(conds, reward_text, ends_at_ts, finished, total, reward_ro
     return embed
 
 
+
+ASTRA_EMOJIS = {
+    "accept": "<:Astra_accept:1141303821176422460>",
+    "time": "<:Astra_time:1141303932061233202>",
+    "x": "<:Astra_x:1141303954555289600>",
+    "locked": "<:Astra_locked:1141824745243942912>",
+    "file": "<:Astra_file1:1141303837181886494>",
+    "support": "<:Astra_support:1141303923752325210>",
+    "user": "<:Astra_user2:1141303942324699206>",
+    "ticket": "<:Astra_ticket:1141833836204937347>",
+}
+
+
+def _goal_progress_bar(percent: float, width: int = 14) -> str:
+    percent = max(0.0, min(100.0, float(percent)))
+    filled = round(width * percent / 100)
+    return f"`{'▰' * filled}{'▱' * (width - filled)}`"
+
+
+def _goal_summary_lines(conditions):
+    lines = []
+    percentages = []
+    for typ, target, current in conditions:
+        icon, name = GOAL_TYPES.get(typ, ("🎯", typ.replace("_", " ").title()))
+        target = max(1, int(target or 1))
+        current = max(0, min(int(current or 0), target))
+        percent = min(100.0, current / target * 100)
+        percentages.append(percent)
+        state = ASTRA_EMOJIS["accept"] if percent >= 100 else "▫️"
+        lines.append(
+            f"{state} **{icon} {name}**\n"
+            f"{_goal_progress_bar(percent)}  **{percent:.0f}%**\n"
+            f"`{current:,}` / `{target:,}`"
+        )
+    overall = sum(percentages) / len(percentages) if percentages else 0.0
+    return lines, percentages, overall
+
+
 class GoalPublicView(discord.ui.LayoutView):
-    """Public, persistent Components V2 presentation for a community goal."""
+    """Clean, persistent Components V2 card for the currently published goal."""
 
     def __init__(self, conditions, reward_text, ends_at_ts, reward_role=None, status="active", started_at=None):
         super().__init__(timeout=None)
@@ -97,58 +135,108 @@ class GoalPublicView(discord.ui.LayoutView):
 
     def _build(self):
         labels = {
-            "active": ("🟢 LIVE", "Das Community-Ziel läuft gerade."),
-            "paused": ("🟡 PAUSIERT", "Dieses Community-Ziel wurde vorübergehend pausiert."),
-            "completed": ("🏆 GESCHAFFT", "Alle Bedingungen wurden erfolgreich erreicht."),
-            "expired": ("⏹️ BEENDET", "Die Laufzeit ist abgelaufen. Nicht alle Bedingungen wurden erreicht."),
-            "cancelled": ("⚪ ABGEBROCHEN", "Dieses Community-Ziel wurde abgebrochen."),
+            "active": ("🟢", "COMMUNITY GOAL", "Das Ziel läuft – gemeinsam schaffen wir das."),
+            "paused": ("🟡", "ZIEL PAUSIERT", "Der Fortschritt bleibt gespeichert, bis es weitergeht."),
+            "completed": (ASTRA_EMOJIS["accept"], "ZIEL ERREICHT", "Alle Bedingungen wurden erfolgreich erfüllt."),
+            "expired": (ASTRA_EMOJIS["x"], "ZIEL NICHT ERREICHT", "Die Laufzeit ist abgelaufen."),
+            "cancelled": (ASTRA_EMOJIS["locked"], "ZIEL BEENDET", "Dieses Ziel wurde vorzeitig beendet."),
         }
-        status_label, status_text = labels.get(self.status, labels["active"])
-        container = discord.ui.Container(accent_color=get_current_colour().value)
-        container.add_item(discord.ui.TextDisplay(
-            "# 🎯 COMMUNITY GOAL\n"
-            f"**{status_label}** · {status_text}\n"
-            + (f"\n⏳ **Endet:** <t:{self.ends_at_ts}:F> · <t:{self.ends_at_ts}:R>" if self.ends_at_ts else "")
+        icon, title, subtitle = labels.get(self.status, labels["active"])
+        card = discord.ui.Container(accent_color=get_current_colour().value)
+        card.add_item(discord.ui.TextDisplay(
+            f"# {icon}  {title}\n"
+            f"*{subtitle}*\n\n"
+            f"{ASTRA_EMOJIS['time']} **Ende**  <t:{self.ends_at_ts}:F>  ·  <t:{self.ends_at_ts}:R>"
+            if self.ends_at_ts else f"# {icon}  {title}\n*{subtitle}*"
         ))
-        container.add_item(discord.ui.Separator())
+        card.add_item(discord.ui.Separator())
 
-        percentages = []
-        condition_blocks = []
-        for typ, target, current in self.conditions:
-            icon, name = GOAL_TYPES.get(typ, ("❓", typ.replace("_", " ").title()))
-            target = max(1, int(target or 1))
-            current = max(0, min(int(current or 0), target))
-            percent = min(100.0, current / target * 100)
-            percentages.append(percent)
-            blocks = 12
-            filled = round(blocks * percent / 100)
-            bar = "▰" * filled + "▱" * (blocks - filled)
-            condition_blocks.append(f"**{icon} {name}** · `{current:,}` / `{target:,}` · **{percent:.0f}%**\n{bar}")
-        overall = sum(percentages) / len(percentages) if percentages else 0
-        container.add_item(discord.ui.TextDisplay("## 📌 Ziele & Fortschritt\n" + "\n\n".join(condition_blocks)))
-        container.add_item(discord.ui.Separator())
-        container.add_item(discord.ui.TextDisplay(
-            f"## 📊 Gesamtfortschritt\n**{overall:.1f}%** · "
-            f"{sum(1 for value in percentages if value >= 100)}/{len(percentages)} Bedingungen erfüllt"
+        lines, percentages, overall = _goal_summary_lines(self.conditions)
+        completed_count = sum(1 for value in percentages if value >= 100)
+        card.add_item(discord.ui.TextDisplay(
+            "## 📈 Fortschritt\n"
+            + ("\n\n".join(lines) if lines else "*Keine Zielbedingungen hinterlegt.*")
+        ))
+        card.add_item(discord.ui.Separator())
+        card.add_item(discord.ui.TextDisplay(
+            "## Gesamtfortschritt\n"
+            f"**{overall:.1f}%**  {_goal_progress_bar(overall, 18)}\n"
+            f"-# {completed_count} von {len(percentages)} Bedingungen erreicht"
         ))
 
         reward_parts = []
         if self.reward_text:
             reward_parts.append(str(self.reward_text)[:900])
         if self.reward_role:
-            reward_parts.append(f"Rollenbelohnung: {self.reward_role.mention}")
+            reward_parts.append(f"{ASTRA_EMOJIS['user']} **Rollenbelohnung**\n{self.reward_role.mention}")
         if reward_parts:
-            container.add_item(discord.ui.Separator())
-            container.add_item(discord.ui.TextDisplay("## 🎁 Belohnung\n" + "\n".join(reward_parts)))
-        container.add_item(discord.ui.Separator())
-        container.add_item(discord.ui.TextDisplay("-# Astra · Community Goals"))
-        self.add_item(container)
+            card.add_item(discord.ui.Separator())
+            card.add_item(discord.ui.TextDisplay("## 🎁 Belohnung\n" + "\n\n".join(reward_parts)))
+
+        card.add_item(discord.ui.Separator())
+        card.add_item(discord.ui.TextDisplay("-# ASTRA  ·  COMMUNITY GOALS"))
+        self.add_item(card)
+
+
+class GoalResultView(discord.ui.LayoutView):
+    """Dedicated completion/expiry announcement, visually distinct from the live card."""
+
+    def __init__(self, conditions, reward_text, reward_role=None, status="completed"):
+        super().__init__(timeout=None)
+        self.conditions = conditions
+        self.reward_text = reward_text
+        self.reward_role = reward_role
+        self.status = status
+        self._build()
+
+    def _build(self):
+        if self.status == "completed":
+            headline = f"{ASTRA_EMOJIS['accept']}  COMMUNITY GOAL GESCHAFFT!"
+            subtitle = "Starke Leistung – eure Community hat alle Ziele erreicht."
+            accent = discord.Color.green().value
+            result_line = f"{ASTRA_EMOJIS['accept']} **Alle Bedingungen erfüllt**"
+        elif self.status == "expired":
+            headline = f"{ASTRA_EMOJIS['x']}  COMMUNITY GOAL NICHT ERREICHT"
+            subtitle = "Die Laufzeit ist vorbei. Danke an alle, die mitgemacht haben!"
+            accent = discord.Color.orange().value
+            result_line = f"{ASTRA_EMOJIS['time']} **Laufzeit abgelaufen**"
+        else:
+            headline = f"{ASTRA_EMOJIS['locked']}  COMMUNITY GOAL BEENDET"
+            subtitle = "Dieses Community-Ziel wurde vorzeitig beendet."
+            accent = get_current_colour().value
+            result_line = f"{ASTRA_EMOJIS['x']} **Vorzeitig beendet**"
+
+        card = discord.ui.Container(accent_color=accent)
+        card.add_item(discord.ui.TextDisplay(f"# {headline}\n*{subtitle}*"))
+        card.add_item(discord.ui.Separator())
+        lines, percentages, overall = _goal_summary_lines(self.conditions)
+        card.add_item(discord.ui.TextDisplay(
+            f"## 🏁 Ergebnis\n{result_line}\n\n"
+            f"**Gesamtfortschritt: {overall:.1f}%**  {_goal_progress_bar(overall, 18)}\n\n"
+            + ("\n\n".join(lines) if lines else "*Keine Bedingungen vorhanden.*")
+        ))
+        reward_parts = []
+        if self.reward_text:
+            reward_parts.append(str(self.reward_text)[:900])
+        if self.reward_role and self.status == "completed":
+            reward_parts.append(f"{ASTRA_EMOJIS['user']} **Freigeschaltete Rollenbelohnung**\n{self.reward_role.mention}")
+        if reward_parts:
+            card.add_item(discord.ui.Separator())
+            card.add_item(discord.ui.TextDisplay("## 🎁 Belohnung\n" + "\n\n".join(reward_parts)))
+        card.add_item(discord.ui.Separator())
+        card.add_item(discord.ui.TextDisplay("-# ASTRA  ·  COMMUNITY GOALS"))
+        self.add_item(card)
 
 
 def build_goal_view(conditions, reward_text, ends_at_ts, reward_role=None, status="active", started_at=None):
     return GoalPublicView(conditions, reward_text, ends_at_ts, reward_role, status, started_at)
 
+
+def build_goal_result_view(conditions, reward_text, reward_role=None, status="completed"):
+    return GoalResultView(conditions, reward_text, reward_role, status)
+
 # --- BUTTON/MODAL FLOW IMPLEMENTATION wie gehabt ---
+
 
 class GoalSetupState:
     def __init__(self, interaction: discord.Interaction, ziel_kanal, reward_role, data_page1):
@@ -156,42 +244,164 @@ class GoalSetupState:
         self.ziel_kanal = ziel_kanal
         self.reward_role = reward_role
         self.data_page1 = data_page1
-        self.message = None
+        self.data_page2 = {}
 
-class WeiterButton(discord.ui.View):
-    def __init__(self, setup_state: GoalSetupState):
+
+
+class GoalSetupStartView(discord.ui.LayoutView):
+    """Initial setup landing card before opening the first modal."""
+
+    def __init__(self, owner_id, channel, reward_role=None):
+        super().__init__(timeout=300)
+        self.owner_id = int(owner_id)
+        self.channel = channel
+        self.reward_role = reward_role
+        card = discord.ui.Container(accent_color=get_current_colour().value)
+        card.add_item(discord.ui.TextDisplay(
+            "# 🧩 COMMUNITY GOALS\n"
+            "*Erstelle ein gemeinsames Ziel für deinen Server.*\n\n"
+            "In wenigen Schritten legst du Laufzeit, Zielwerte und Belohnungen fest. "
+            "Anschließend erhältst du eine Vorschau, bevor das Goal veröffentlicht wird."
+        ))
+        card.add_item(discord.ui.Separator())
+        card.add_item(discord.ui.TextDisplay(
+            f"## 📢 Veröffentlichung\n**Channel:** {self.channel.mention}\n"
+            + (f"**Rollenbelohnung:** {self.reward_role.mention}" if self.reward_role else "**Rollenbelohnung:** Keine")
+        ))
+        card.add_item(discord.ui.Separator())
+        card.add_item(discord.ui.TextDisplay(
+            "## 🛠️ Setup-Ablauf\n"
+            "1. Laufzeit, erste Ziele und Belohnung festlegen\n"
+            "2. Weitere Zielbedingungen ergänzen\n"
+            "3. Alles prüfen und veröffentlichen"
+        ))
+        card.add_item(discord.ui.Separator())
+        card.add_item(discord.ui.TextDisplay("-# ASTRA  ·  COMMUNITY GOALS"))
+        self.add_item(card)
+
+        row = discord.ui.ActionRow()
+        button = discord.ui.Button(label="Setup starten", style=discord.ButtonStyle.primary, emoji="🧩")
+        button.callback = self._start
+        row.add_item(button)
+        self.add_item(row)
+
+    async def _start(self, interaction):
+        if interaction.user.id != self.owner_id:
+            return await interaction.response.send_message(
+                "Nur die Person, die das Setup gestartet hat, kann fortfahren.",
+                ephemeral=True,
+            )
+        await interaction.response.send_modal(GoalModalPage1(self.channel, self.reward_role))
+
+
+class GoalSetupPage1View(discord.ui.LayoutView):
+    """Ephemeral V2 setup panel shown after the first modal."""
+
+    def __init__(self, setup_state):
         super().__init__(timeout=300)
         self.setup_state = setup_state
+        self._build()
 
-    @discord.ui.button(label="Weiter", style=discord.ButtonStyle.primary)
-    async def weiter(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if interaction.user != self.setup_state.interaction.user:
-            return await interaction.response.send_message("Nur der Ersteller kann fortfahren.", ephemeral=True)
+    def _build(self):
+        data = self.setup_state.data_page1
+        ends_ts = parse_time_input(data["dauer"])
+        card = discord.ui.Container(accent_color=get_current_colour().value)
+        card.add_item(discord.ui.TextDisplay(
+            "# 🧩 COMMUNITY GOAL ERSTELLEN\n"
+            "*Schritt 1 von 2 · Grundeinstellungen*\n\n"
+            f"📢 **Ziel-Channel**\n{self.setup_state.ziel_kanal.mention}\n\n"
+            f"{ASTRA_EMOJIS['time']} **Laufzeit**\n<t:{ends_ts}:F>  ·  <t:{ends_ts}:R>"
+        ))
+        conditions = []
+        for key, typ in (("nachrichten", "messages"), ("voice_minuten", "voice_minutes"), ("xp", "xp")):
+            if data.get(key):
+                icon, name = GOAL_TYPES[typ]
+                conditions.append(f"{icon} **{name}:** `{int(data[key]):,}`")
+        card.add_item(discord.ui.Separator())
+        card.add_item(discord.ui.TextDisplay(
+            "## 🎯 Bisherige Ziele\n" + ("\n".join(conditions) if conditions else "*Weitere Ziele legst du im nächsten Schritt fest.*")
+        ))
+        if data.get("belohnung_text") or self.setup_state.reward_role:
+            reward = data.get("belohnung_text") or ""
+            if self.setup_state.reward_role:
+                reward += ("\n" if reward else "") + self.setup_state.reward_role.mention
+            card.add_item(discord.ui.Separator())
+            card.add_item(discord.ui.TextDisplay("## 🎁 Belohnung\n" + reward[:900]))
+        card.add_item(discord.ui.Separator())
+        card.add_item(discord.ui.TextDisplay("-# Prüfe deine Angaben. Im nächsten Schritt kannst du weitere Bedingungen hinzufügen."))
+        self.add_item(card)
+
+        row = discord.ui.ActionRow()
+        next_button = discord.ui.Button(label="Weitere Ziele festlegen", style=discord.ButtonStyle.primary, emoji="➡️")
+        next_button.callback = self._next
+        row.add_item(next_button)
+        self.add_item(row)
+
+    async def _next(self, interaction):
+        if interaction.user.id != self.setup_state.interaction.user.id:
+            return await interaction.response.send_message("Nur die Person, die das Ziel erstellt, kann fortfahren.", ephemeral=True)
         await interaction.response.send_modal(GoalModalPage2(self.setup_state))
-        return None
 
 
-class FertigButton(discord.ui.View):
-    def __init__(self, setup_state: GoalSetupState, cond_lines, ends_ts, belohnung_text):
+class GoalSetupReviewView(discord.ui.LayoutView):
+    """Final review card with a publish action."""
+
+    def __init__(self, setup_state, conditions, ends_ts):
         super().__init__(timeout=300)
         self.setup_state = setup_state
-        self.cond_lines = cond_lines
+        self.conditions = conditions
         self.ends_ts = ends_ts
-        self.belohnung_text = belohnung_text
+        self._build()
 
-    @discord.ui.button(label="Fertig", style=discord.ButtonStyle.success)
-    async def fertig(self, interaction: discord.Interaction, button: discord.ui.Button):
+    def _build(self):
+        state = self.setup_state
+        card = discord.ui.Container(accent_color=get_current_colour().value)
+        card.add_item(discord.ui.TextDisplay(
+            "# 🚀 COMMUNITY GOAL\n"
+            "*Letzter Schritt · Prüfen & veröffentlichen*\n\n"
+            f"📢 **Veröffentlichung**\n{state.ziel_kanal.mention}\n\n"
+            f"{ASTRA_EMOJIS['time']} **Endet**\n<t:{self.ends_ts}:F>  ·  <t:{self.ends_ts}:R>"
+        ))
+        lines = []
+        for typ, target in self.conditions:
+            icon, name = GOAL_TYPES.get(typ, ("🎯", typ))
+            lines.append(f"{icon} **{name}** · `{target:,}`")
+        card.add_item(discord.ui.Separator())
+        card.add_item(discord.ui.TextDisplay("## 🎯 Zielbedingungen\n" + "\n".join(lines)))
+        reward_parts = []
+        if state.data_page1.get("belohnung_text"):
+            reward_parts.append(state.data_page1["belohnung_text"][:900])
+        if state.reward_role:
+            reward_parts.append(f"{ASTRA_EMOJIS['user']} {state.reward_role.mention}")
+        if reward_parts:
+            card.add_item(discord.ui.Separator())
+            card.add_item(discord.ui.TextDisplay("## 🎁 Belohnung\n" + "\n".join(reward_parts)))
+        card.add_item(discord.ui.Separator())
+        card.add_item(discord.ui.TextDisplay(
+            "Alles korrekt? Mit **Veröffentlichen** wird das Ziel im ausgewählten Channel gepostet."
+        ))
+        self.add_item(card)
+
+        row = discord.ui.ActionRow()
+        publish = discord.ui.Button(label="Goal veröffentlichen", style=discord.ButtonStyle.success, emoji="🚀")
+        publish.callback = self._publish
+        row.add_item(publish)
+        self.add_item(row)
+
+    async def _publish(self, interaction):
+        if interaction.user.id != self.setup_state.interaction.user.id:
+            return await interaction.response.send_message("Nur die Person, die das Ziel erstellt, kann es veröffentlichen.", ephemeral=True)
         await CommunityGoalsGroup.create_goal_from_modal(
             {**self.setup_state.data_page1, **self.setup_state.data_page2},
             self.setup_state.ziel_kanal,
             interaction,
             self.setup_state.reward_role
         )
-        # **View nach Klick deaktivieren**
         try:
-            await interaction.response.edit_message(view=None)
-        except Exception:
+            await interaction.message.edit(view=None)
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
             pass
+
 class GoalModalPage1(discord.ui.Modal, title="Community Goal erstellen (1/2)"):
     dauer = discord.ui.TextInput(label="Ende (Tage, Datum oder Uhrzeit)", required=True, placeholder="z.B. 14 oder 05.08.2025 18:00 oder 18:00")
     belohnung_text = discord.ui.TextInput(label="Belohnung (optional, Text)", required=False, placeholder="Text, z.B. '500 Coins'")
@@ -217,27 +427,8 @@ class GoalModalPage1(discord.ui.Modal, title="Community Goal erstellen (1/2)"):
         if not ends_ts or ends_ts <= int(time.time()):
             return await interaction.response.send_message("Ungültiges Enddatum.", ephemeral=True)
 
-        cond_lines = []
-        if data_page1["nachrichten"]:
-            cond_lines.append(
-                f"{GOAL_TYPES['messages'][1]} **{GOAL_TYPES['messages'][0]}:** {int(data_page1['nachrichten']):,}")
-        if data_page1["voice_minuten"]:
-            cond_lines.append(
-                f"{GOAL_TYPES['voice_minutes'][1]} **{GOAL_TYPES['voice_minutes'][0]}:** {int(data_page1['voice_minuten']):,}")
-        if data_page1["xp"]:
-            cond_lines.append(f"{GOAL_TYPES['xp'][1]} **{GOAL_TYPES['xp'][0]}:** {int(data_page1['xp']):,}")
-
-        embed = discord.Embed(
-            title="📋 Zielübersicht (1/2)",
-            description=f"**Ende:** <t:{ends_ts}:f>\n\n" + (
-                "\n".join(cond_lines) if cond_lines else "*Noch kein Ziel angegeben*"),
-            color=get_current_colour()
-        )
-        if data_page1["belohnung_text"]:
-            embed.add_field(name="🏱 Belohnung", value=data_page1["belohnung_text"], inline=False)
-
         setup_state = GoalSetupState(interaction, self.ziel_kanal, self.reward_role, data_page1)
-        await interaction.response.send_message(embed=embed, view=WeiterButton(setup_state), ephemeral=True)
+        await interaction.response.send_message(view=GoalSetupPage1View(setup_state), ephemeral=True)
         return None
 
 
@@ -276,23 +467,21 @@ class GoalModalPage2(discord.ui.Modal, title="Community Goal erstellen (2/2)"):
         ]
         conds = [(typ, val) for typ, val in mapping if val and val > 0]
         if not conds:
-            return await interaction.response.send_message("Du musst mindestens eine Bedingung ausfüllen!",
-                                                           ephemeral=True)
+            return await interaction.response.send_message(
+                "Du musst mindestens eine Bedingung mit einem Wert größer als 0 festlegen.",
+                ephemeral=True,
+            )
 
-        # (Rest wie gehabt, optional das Embed-Preview)
         ends_ts = parse_time_input(full_data["dauer"])
-        cond_lines = "\n".join(f"{GOAL_TYPES[typ][1]} **{GOAL_TYPES[typ][0]}:** {val:,}" for typ, val in conds)
+        if not ends_ts or ends_ts <= int(time.time()):
+            return await interaction.response.send_message(
+                "Das Enddatum ist ungültig oder liegt in der Vergangenheit.",
+                ephemeral=True,
+            )
 
-        embed = discord.Embed(
-            title="📋 Zielübersicht (komplett)",
-            description=f"**Ende:** <t:{ends_ts}:f>\n\n{cond_lines}",
-            color=discord.Color.green()
+        await interaction.response.edit_message(
+            view=GoalSetupReviewView(self.setup_state, conds, ends_ts)
         )
-        reward_text = full_data.get("belohnung_text")
-        if reward_text:
-            embed.add_field(name="🏱 Belohnung", value=reward_text, inline=False)
-
-        await interaction.response.edit_message(embed=embed, view=FertigButton(self.setup_state, cond_lines, ends_ts, reward_text))
 
 @app_commands.guild_only()
 @app_commands.checks.has_permissions(manage_events=True)
@@ -313,7 +502,10 @@ class CommunityGoalsGroup(app_commands.Group):
         channel: discord.TextChannel,
         belohnung_rolle: Optional[discord.Role] = None
     ):
-        await interaction.response.send_modal(GoalModalPage1(channel, belohnung_rolle))
+        await interaction.response.send_message(
+            view=GoalSetupStartView(interaction.user.id, channel, belohnung_rolle),
+            ephemeral=True,
+        )
 
     @staticmethod
     async def create_goal_from_modal(goal_data, channel, interaction: discord.Interaction,
@@ -652,6 +844,25 @@ class CommunityGoalsCog(commands.Cog):
                     await cur.execute("UPDATE community_goals SET reward_granted=1 WHERE id=%s", (goal_id,))
                     await conn.commit()
         await self._edit_public_message(tuple(goal), conditions, status)
+
+        # A separate, polished result announcement is posted exactly once when a goal ends.
+        channel_id = int(goal[7] or 0)
+        channel = guild.get_channel(channel_id) if guild and channel_id else None
+        if channel is None and guild and channel_id:
+            try:
+                channel = await guild.fetch_channel(channel_id)
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                channel = None
+        if channel:
+            role = guild.get_role(int(goal[4])) if guild and goal[4] else None
+            try:
+                await channel.send(view=build_goal_result_view(
+                    conditions, goal[5], role, status
+                ))
+            except (discord.Forbidden, discord.HTTPException):
+                logging.getLogger("Astra.CommunityGoals").exception(
+                    "Community Goal result announcement could not be sent for goal %s", goal_id
+                )
 
     async def schedule_goal_end_tasks(self):
         await self.bot.wait_until_ready()
