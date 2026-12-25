@@ -4,7 +4,7 @@ import html
 import re
 import io  # NEW
 from datetime import datetime, timedelta, timezone
-from typing import Dict, Tuple, Optional, Literal
+from typing import Dict, Tuple, Optional, Literal, List
 
 import aiohttp
 import aiomysql
@@ -169,8 +169,20 @@ class Notifier(commands.Cog):
 
     async def cog_load(self):
         self.http = aiohttp.ClientSession()
+        await self._ensure_subscription_schema()
         self.check_for_updates.change_interval(minutes=POLL_INTERVAL_MINUTES)
         self.check_for_updates.start()
+
+    async def _ensure_subscription_schema(self):
+        """Ergänzt den individuellen Status einmalig; bestehende Statuswerte bleiben erhalten."""
+        async with self.pool.acquire() as conn, conn.cursor() as cur:
+            await cur.execute("SHOW COLUMNS FROM subscriptions LIKE 'enabled'")
+            exists = await cur.fetchone()
+            if not exists:
+                await cur.execute(
+                    "ALTER TABLE subscriptions ADD COLUMN enabled TINYINT(1) NOT NULL DEFAULT 1"
+                )
+                logging.info("[Notifier] Spalte subscriptions.enabled wurde angelegt.")
 
     async def cog_unload(self):
         self.check_for_updates.cancel()
@@ -190,8 +202,8 @@ class Notifier(commands.Cog):
             await cur.execute(
                 """
                 INSERT INTO subscriptions
-                (guild_id, discord_channel_id, platform, content_id, ping_role_id, last_item_id, last_sent_at)
-                    VALUES (%s, %s, %s, %s, %s, NULL, NULL) AS new
+                (guild_id, discord_channel_id, platform, content_id, ping_role_id, last_item_id, last_sent_at, enabled)
+                    VALUES (%s, %s, %s, %s, %s, NULL, NULL, 1) AS new
                 ON DUPLICATE KEY UPDATE ping_role_id = new.ping_role_id,
                                         last_item_id = IF(subscriptions.content_id <> new.content_id, NULL,
                                                           subscriptions.last_item_id),
@@ -227,6 +239,36 @@ class Notifier(commands.Cog):
             row = await cur.fetchone()
         return True if row is None else bool(row[0])
 
+    async def set_subscription_enabled(
+        self, guild_id: int, platform: str, channel_id: int, content_id: str, enabled: bool
+    ):
+        async with self.pool.acquire() as conn, conn.cursor() as cur:
+            await cur.execute(
+                """UPDATE subscriptions SET enabled=%s
+                   WHERE guild_id=%s AND platform=%s AND discord_channel_id=%s AND content_id=%s""",
+                (1 if enabled else 0, str(guild_id), platform, str(channel_id), content_id),
+            )
+            return cur.rowcount
+
+    async def get_subscriptions(self, guild_id: int, platform: Optional[str] = None):
+        async with self.pool.acquire() as conn, conn.cursor() as cur:
+            if platform:
+                await cur.execute(
+                    """SELECT platform, content_id, discord_channel_id, ping_role_id,
+                              last_item_id, last_sent_at, enabled
+                       FROM subscriptions WHERE guild_id=%s AND platform=%s
+                       ORDER BY content_id""",
+                    (str(guild_id), platform),
+                )
+            else:
+                await cur.execute(
+                    """SELECT platform, content_id, discord_channel_id, ping_role_id,
+                              last_item_id, last_sent_at, enabled
+                       FROM subscriptions WHERE guild_id=%s ORDER BY platform, content_id""",
+                    (str(guild_id),),
+                )
+            return await cur.fetchall()
+
     async def _update_last_sent(
         self,
         guild_id: int,
@@ -251,12 +293,14 @@ class Notifier(commands.Cog):
     async def check_for_updates(self):
         async with self.pool.acquire() as conn, conn.cursor() as cur:
             await cur.execute(
-                "SELECT guild_id, discord_channel_id, platform, content_id, ping_role_id, last_item_id FROM subscriptions"
+                "SELECT guild_id, discord_channel_id, platform, content_id, ping_role_id, last_item_id, enabled FROM subscriptions"
             )
             subs = await cur.fetchall()
 
-        for guild_id, channel_id, platform, content_id, ping_role_id, last_item_id in subs:
+        for guild_id, channel_id, platform, content_id, ping_role_id, last_item_id, subscription_enabled in subs:
             try:
+                if not bool(subscription_enabled):
+                    continue
                 g_id = int(guild_id)
                 guild = self.bot.get_guild(g_id)
                 if guild is None:
@@ -682,182 +726,263 @@ class Notifier(commands.Cog):
         return self._twitch_token
 
 
+class NotifierAddModal(discord.ui.Modal):
+    def __init__(self, view: "NotifierPanelView"):
+        super().__init__(title=f"{view.platform_label} abonnieren", timeout=300)
+        self.panel = view
+        self.content_input = discord.ui.TextInput(
+            label="YouTube-Kanal-ID / Handle" if view.platform == "youtube" else "Twitch-Kanalname",
+            placeholder="UC… oder @handle" if view.platform == "youtube" else "kanalname",
+            max_length=255,
+            required=True,
+        )
+        self.target_input = discord.ui.TextInput(
+            label="Discord-Zielkanal-ID",
+            placeholder="ID des Textkanals",
+            max_length=22,
+            required=True,
+        )
+        self.role_input = discord.ui.TextInput(
+            label="Ping-Rollen-ID (optional)",
+            placeholder="Leer lassen, wenn keine Rolle gepingt werden soll",
+            max_length=22,
+            required=False,
+        )
+        self.add_item(self.content_input)
+        self.add_item(self.target_input)
+        self.add_item(self.role_input)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        cog = interaction.client.get_cog("Notifier")
+        if not isinstance(cog, Notifier) or interaction.guild is None:
+            return await interaction.response.send_message("Der Notifier ist gerade nicht verfügbar.", ephemeral=True)
+
+        try:
+            target_id = int(str(self.target_input.value).strip())
+            role_raw = str(self.role_input.value).strip()
+            role_id = int(role_raw) if role_raw else None
+        except ValueError:
+            return await interaction.response.send_message(
+                "Bitte gib gültige numerische Discord-IDs für Zielkanal und Rolle ein.", ephemeral=True
+            )
+
+        target = interaction.guild.get_channel(target_id)
+        if target is None:
+            try:
+                target = await interaction.guild.fetch_channel(target_id)
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                target = None
+        if not isinstance(target, discord.TextChannel):
+            return await interaction.response.send_message("Der angegebene Zielkanal ist kein erreichbarer Textkanal.", ephemeral=True)
+
+        role = interaction.guild.get_role(role_id) if role_id else None
+        if role_id and role is None:
+            return await interaction.response.send_message("Die angegebene Ping-Rolle wurde auf diesem Server nicht gefunden.", ephemeral=True)
+
+        raw_content = str(self.content_input.value).strip()
+        if self.panel.platform == "youtube":
+            content_id = await cog._resolve_youtube_channel_id(raw_content) or raw_content
+        else:
+            content_id = raw_content.lstrip("@").lower()
+
+        await cog.subscribe(interaction.guild.id, self.panel.platform, target.id, content_id, role.id if role else None)
+        await self.panel.refresh()
+        await interaction.response.edit_message(view=self.panel)
+
+
+class NotifierPlatformToggle(discord.ui.Button):
+    def __init__(self, panel: "NotifierPanelView", enabled: bool):
+        self.panel = panel
+        super().__init__(
+            label="Plattform deaktivieren" if enabled else "Plattform aktivieren",
+            style=discord.ButtonStyle.danger if enabled else discord.ButtonStyle.success,
+            emoji="⏸️" if enabled else "▶️",
+            row=0,
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        cog = interaction.client.get_cog("Notifier")
+        if not isinstance(cog, Notifier):
+            return await interaction.response.send_message("Notifier nicht verfügbar.", ephemeral=True)
+        current = await cog.is_enabled(interaction.guild_id, self.panel.platform)
+        await cog.set_enabled(interaction.guild_id, self.panel.platform, not current)
+        await self.panel.refresh()
+        await interaction.response.edit_message(view=self.panel)
+
+
+class NotifierAddButton(discord.ui.Button):
+    def __init__(self, panel: "NotifierPanelView"):
+        self.panel = panel
+        super().__init__(label="Kanal hinzufügen", style=discord.ButtonStyle.primary, emoji="➕", row=0)
+
+    async def callback(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(NotifierAddModal(self.panel))
+
+
+class NotifierSubscriptionSelect(discord.ui.Select):
+    def __init__(self, panel: "NotifierPanelView", rows):
+        self.panel = panel
+        options = []
+        for index, (platform, content_id, channel_id, role_id, last_item, last_sent, enabled) in enumerate(rows[:25]):
+            label = str(content_id)[:100]
+            description = f"Ziel: #{channel_id} • {'Aktiv' if enabled else 'Pausiert'}"
+            options.append(discord.SelectOption(
+                label=label,
+                value=str(index),
+                description=description[:100],
+                emoji="🟢" if enabled else "⏸️",
+            ))
+        super().__init__(
+            placeholder="Abonnement auswählen …",
+            min_values=1,
+            max_values=1,
+            options=options,
+            row=1,
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        self.panel.selected_subscription = self.values[0]
+        await interaction.response.edit_message(view=self.panel)
+
+
+class NotifierSelectedAction(discord.ui.Button):
+    def __init__(self, panel: "NotifierPanelView", action: str, disabled: bool):
+        self.panel = panel
+        self.action = action
+        if action == "toggle":
+            label, emoji, style = "Status umschalten", "🔄", discord.ButtonStyle.secondary
+        else:
+            label, emoji, style = "Abo entfernen", "🗑️", discord.ButtonStyle.danger
+        super().__init__(label=label, emoji=emoji, style=style, disabled=disabled, row=2)
+
+    async def callback(self, interaction: discord.Interaction):
+        cog = interaction.client.get_cog("Notifier")
+        if not isinstance(cog, Notifier) or not self.panel.selected_subscription:
+            return await interaction.response.send_message("Bitte zuerst ein Abonnement auswählen.", ephemeral=True)
+        try:
+            selected_index = int(self.panel.selected_subscription)
+            selected_row = self.panel._rows[selected_index]
+            _, content_id, channel_id, _, _, _, _ = selected_row
+            channel_id = int(channel_id)
+        except (ValueError, TypeError, IndexError):
+            return await interaction.response.send_message("Die Auswahl ist ungültig. Bitte erneut auswählen.", ephemeral=True)
+
+        if self.action == "delete":
+            await cog.delete_subscription(interaction.guild_id, self.panel.platform, channel_id, content_id)
+            self.panel.selected_subscription = None
+        else:
+            rows = await cog.get_subscriptions(interaction.guild_id, self.panel.platform)
+            current = next((bool(r[6]) for r in rows if int(r[2]) == channel_id and str(r[1]) == content_id), None)
+            if current is None:
+                return await interaction.response.send_message("Abonnement wurde nicht gefunden.", ephemeral=True)
+            await cog.set_subscription_enabled(interaction.guild_id, self.panel.platform, channel_id, content_id, not current)
+        await self.panel.refresh()
+        await interaction.response.edit_message(view=self.panel)
+
+
+class NotifierPanelView(discord.ui.LayoutView):
+    def __init__(self, cog: Notifier, guild: discord.Guild, platform: Optional[str] = None):
+        super().__init__(timeout=600)
+        self.cog = cog
+        self.guild = guild
+        self.platform = platform
+        self.platform_label = "YouTube" if platform == "youtube" else "Twitch"
+        self.selected_subscription: Optional[str] = None
+        self._rows = []
+        self._build_task = None
+
+    async def initialize(self):
+        await self.refresh()
+        return self
+
+    async def refresh(self):
+        self.clear_items()
+        platforms = [self.platform] if self.platform else ["youtube", "twitch"]
+        settings = {p: await self.cog.is_enabled(self.guild.id, p) for p in platforms}
+        rows = await self.cog.get_subscriptions(self.guild.id, self.platform)
+        self._rows = rows
+
+        if self.platform:
+            container = discord.ui.Container(accent_color=(YOUTUBE_COLOR if self.platform == "youtube" else TWITCH_COLOR).value)
+            enabled = settings[self.platform]
+            active = sum(1 for r in rows if bool(r[6]))
+            paused = len(rows) - active
+            container.add_item(discord.ui.TextDisplay(
+                f"# {'📺' if self.platform == 'youtube' else '🟣'} {self.platform_label} Notifier\n"
+                f"{'🟢 Plattform ist aktiviert' if enabled else '🔴 Plattform ist global pausiert'}\n"
+                f"**{len(rows)}** Abonnements · **{active}** aktiv · **{paused}** pausiert"
+            ))
+            container.add_item(discord.ui.Separator())
+            container.add_item(discord.ui.TextDisplay(
+                "Die globale Einstellung pausiert alle Abos dieser Plattform. Individuelle Statuswerte bleiben dabei erhalten."
+            ))
+            container.add_item(discord.ui.ActionRow(NotifierPlatformToggle(self, enabled), NotifierAddButton(self)))
+            container.add_item(discord.ui.Separator())
+            if rows:
+                lines = []
+                for _, content_id, channel_id, role_id, last_item, last_sent, sub_enabled in rows[:20]:
+                    status = "🟢 Aktiv" if sub_enabled else "⏸️ Individuell pausiert"
+                    role = f" • Ping <@&{role_id}>" if role_id else ""
+                    lines.append(f"**{content_id}** → <#{channel_id}>\n{status}{role}")
+                if len(rows) > 20:
+                    lines.append(f"… und {len(rows) - 20} weitere Abos.")
+                container.add_item(discord.ui.TextDisplay("\n\n".join(lines)))
+                container.add_item(discord.ui.ActionRow(NotifierSubscriptionSelect(self, rows)))
+                container.add_item(discord.ui.ActionRow(
+                    NotifierSelectedAction(self, "toggle", self.selected_subscription is None),
+                    NotifierSelectedAction(self, "delete", self.selected_subscription is None),
+                ))
+            else:
+                container.add_item(discord.ui.TextDisplay("Noch keine Abonnements eingerichtet. Über **Kanal hinzufügen** kannst du den ersten Kanal eintragen."))
+            self.add_item(container)
+        else:
+            container = discord.ui.Container(accent_color=get_current_colour().value)
+            container.add_item(discord.ui.TextDisplay("# 📢 Astra Notifier\nGlobale Plattformsteuerung und Abonnementübersicht"))
+            container.add_item(discord.ui.Separator())
+            for platform in ("youtube", "twitch"):
+                enabled = settings[platform]
+                platform_rows = await self.cog.get_subscriptions(self.guild.id, platform)
+                active = sum(1 for r in platform_rows if bool(r[6]))
+                paused = len(platform_rows) - active
+                label = "YouTube" if platform == "youtube" else "Twitch"
+                icon = "📺" if platform == "youtube" else "🟣"
+                state = "🟢 Global aktiviert" if enabled else "🔴 Global pausiert"
+                container.add_item(discord.ui.TextDisplay(
+                    f"## {icon} {label}\n{state} · {len(platform_rows)} Abos · {active} individuell aktiv · {paused} pausiert"
+                ))
+                container.add_item(discord.ui.Separator())
+            container.add_item(discord.ui.TextDisplay(
+                "Öffne `/benachrichtigung youtube` oder `/benachrichtigung twitch`, um die jeweilige Plattform und ihre einzelnen Abos zu verwalten."
+            ))
+            self.add_item(container)
+
+
 @app_commands.guild_only()
 class Benachrichtigung(app_commands.Group):
     def __init__(self, bot: commands.Bot):
         super().__init__(name="benachrichtigung", description="Benachrichtigungen für YouTube & Twitch")
         self.bot = bot
 
-    @app_commands.command(name="info", description="Zeigt Informationen und aktive Benachrichtigungen an")
+    async def _open_panel(self, interaction: discord.Interaction, platform: Optional[str]):
+        cog = interaction.client.get_cog("Notifier")
+        if not isinstance(cog, Notifier) or interaction.guild is None:
+            return await interaction.response.send_message("❌ Der Notifier ist gerade nicht verfügbar.", ephemeral=True)
+        view = await NotifierPanelView(cog, interaction.guild, platform).initialize()
+        await interaction.response.send_message(view=view, ephemeral=True)
+
+    @app_commands.command(name="info", description="Zeigt den Status aller Notifier-Abonnements")
     async def info(self, interaction: discord.Interaction):
-        """Zeigt alle aktiven YouTube- und Twitch-Abos dieses Servers."""
-        cog: Optional[Notifier] = interaction.client.get_cog("Notifier")  # type: ignore
-        if not cog:
-            return await interaction.response.send_message(
-                embed=astra_embed(
-                    title="❌ Notifier nicht bereit",
-                    description="Bitte versuche es gleich erneut.",
-                    author=interaction.user,
-                    guild=interaction.guild,
-                ),
-                ephemeral=True,
-            )
+        await self._open_panel(interaction, None)
 
-        # --- Datenbankabfrage: alle Subscriptions dieses Servers holen
-        async with cog.pool.acquire() as conn, conn.cursor() as cur:
-            await cur.execute(
-                """
-                SELECT platform, content_id, discord_channel_id, ping_role_id, last_item_id, last_sent_at
-                  FROM subscriptions
-                 WHERE guild_id=%s
-                """,
-                (str(interaction.guild_id),),
-            )
-            subs = await cur.fetchall()
-
-        # --- Embed vorbereiten
-        desc = (
-            "Dieser Notifier überprüft regelmäßig Twitch-Streams und YouTube-Kanäle "
-            "und sendet automatisch eine Nachricht, wenn jemand live geht oder ein neues Video hochlädt.\n\n"
-            "🔔 **Befehle:**\n"
-            "• `/benachrichtigung twitch` – Twitch-Kanäle hinzufügen oder entfernen\n"
-            "• `/benachrichtigung youtube` – YouTube-Kanäle hinzufügen oder entfernen\n\n"
-            "Hier siehst du alle aktuell aktiven Benachrichtigungen:"
-        )
-
-        embed = astra_embed(
-            title="📢 Astra Notifier Info",
-            description=desc,
-            color=discord.Colour.blurple(),
-            author=interaction.user,
-            guild=interaction.guild,
-        )
-
-        if not subs:
-            embed.add_field(
-                name="Keine aktiven Benachrichtigungen",
-                value="🚫 Es sind momentan keine YouTube- oder Twitch-Kanäle abonniert.",
-                inline=False,
-            )
-        else:
-            twitch_list = []
-            yt_list = []
-            for platform, content_id, ch_id, role_id, last_item, last_sent in subs:
-                channel_mention = f"<#{ch_id}>"
-                ping_text = f"<@&{role_id}>" if role_id else "—"
-                last_line = f"🕒 {last_sent:%Y-%m-%d %H:%M}" if last_sent else "—"
-                line = f"**{content_id}** → {channel_mention}\n🔔 Ping: {ping_text}\nZuletzt gesendet: {last_line}"
-
-                if platform == "twitch":
-                    twitch_list.append(line)
-                elif platform == "youtube":
-                    yt_list.append(line)
-
-            if yt_list:
-                embed.add_field(
-                    name="📺 YouTube-Abos",
-                    value="\n\n".join(yt_list),
-                    inline=False,
-                )
-            if twitch_list:
-                embed.add_field(
-                    name="🟣 Twitch-Abos",
-                    value="\n\n".join(twitch_list),
-                    inline=False,
-                )
-
-        embed.set_footer(text="Astra Notifier • Statusübersicht")
-
-        await interaction.response.send_message(embed=embed, ephemeral=True)
-
-
-    @app_commands.command(name="youtube", description="YouTube-Kanal hinzufügen oder entfernen")
+    @app_commands.command(name="youtube", description="YouTube-Notifier konfigurieren")
     @app_commands.checks.has_permissions(manage_guild=True)
-    @app_commands.describe(
-        aktion="Hinzufügen oder Entfernen",
-        channel="Discord-Kanal für Benachrichtigungen",
-        channelname="YouTube-Channel (ID/Handle/URL/Name)",
-        rolle="(Optional) Rolle, die gepingt wird",
-    )
-    async def youtube(
-        self,
-        interaction: discord.Interaction,
-        aktion: Literal["Hinzufügen", "Entfernen"],
-        channel: discord.TextChannel,
-        channelname: str,
-        rolle: Optional[discord.Role] = None,
-    ):
-        cog: Optional[Notifier] = interaction.client.get_cog("Notifier")  # type: ignore
-        if not cog:
-            return await interaction.response.send_message(
-                embed=astra_embed(title="❌ Notifier nicht bereit", description="Bitte versuche es gleich erneut.", author=interaction.user, guild=interaction.guild),
-                ephemeral=True,
-            )
+    async def youtube(self, interaction: discord.Interaction):
+        await self._open_panel(interaction, "youtube")
 
-        if aktion == "Hinzufügen":
-            yt_id = await cog._resolve_youtube_channel_id(channelname) or channelname
-            await cog.subscribe(interaction.guild_id, "youtube", channel.id, yt_id, rolle.id if rolle else None)
-            await cog.set_enabled(interaction.guild_id, "youtube", True)
-            await interaction.response.send_message(
-                embed=astra_embed(
-                    title="✅ YouTube-Abo hinzugefügt",
-                    description=f"**Channel:** `{channelname}` → `{yt_id}`\n**Ziel:** {channel.mention}\n**Ping:** {rolle.mention if rolle else '—'}\n**Modus:** {'RSS' if YOUTUBE_USE_RSS else 'YouTube Data API'}",
-                    color=YOUTUBE_COLOR,
-                    author=interaction.user,
-                    guild=interaction.guild,
-                ),
-                ephemeral=True,
-            )
-        else:
-            await cog.delete_subscription(interaction.guild_id, "youtube", channel.id, channelname)
-            await interaction.response.send_message(
-                embed=astra_embed(title="🗑️ YouTube-Abo entfernt", description=f"**Channel:** `{channelname}`\n**Ziel:** {channel.mention}", color=YOUTUBE_COLOR, author=interaction.user, guild=interaction.guild),
-                ephemeral=True,
-            )
-
-    @app_commands.command(name="twitch", description="Twitch-Kanal hinzufügen oder entfernen")
+    @app_commands.command(name="twitch", description="Twitch-Notifier konfigurieren")
     @app_commands.checks.has_permissions(manage_guild=True)
-    @app_commands.describe(
-        aktion="Hinzufügen oder Entfernen",
-        channel="Discord-Kanal für Benachrichtigungen",
-        channelname="Twitch-Channelname",
-        rolle="(Optional) Rolle, die gepingt wird",
-    )
-    async def twitch(
-        self,
-        interaction: discord.Interaction,
-        aktion: Literal["Hinzufügen", "Entfernen"],
-        channel: discord.TextChannel,
-        channelname: str,
-        rolle: Optional[discord.Role] = None,
-    ):
-        cog: Optional[Notifier] = interaction.client.get_cog("Notifier")  # type: ignore
-        if not cog:
-            return await interaction.response.send_message(
-                embed=astra_embed(title="❌ Notifier nicht bereit", description="Bitte versuche es gleich erneut.", author=interaction.user, guild=interaction.guild),
-                ephemeral=True,
-            )
-
-        login = channelname.lower()
-        if aktion == "Hinzufügen":
-            await cog.subscribe(interaction.guild_id, "twitch", channel.id, login, rolle.id if rolle else None)
-            await cog.set_enabled(interaction.guild_id, "twitch", True)
-            await interaction.response.send_message(
-                embed=astra_embed(
-                    title="✅ Twitch-Abo hinzugefügt",
-                    description=f"**Login:** `{login}`\n**Ziel:** {channel.mention}\n**Ping:** {rolle.mention if rolle else '—'}",
-                    color=TWITCH_COLOR,
-                    author=interaction.user,
-                    guild=interaction.guild,
-                ),
-                ephemeral=True,
-            )
-        else:
-            await cog.delete_subscription(interaction.guild_id, "twitch", channel.id, login)
-            await interaction.response.send_message(
-                embed=astra_embed(title="🗑️ Twitch-Abo entfernt", description=f"**Login:** `{login}`\n**Ziel:** {channel.mention}", color=TWITCH_COLOR, author=interaction.user, guild=interaction.guild),
-                ephemeral=True,
-            )
+    async def twitch(self, interaction: discord.Interaction):
+        await self._open_panel(interaction, "twitch")
 
 
 async def setup(bot: commands.Bot):
