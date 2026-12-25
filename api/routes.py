@@ -5484,7 +5484,7 @@ def list_giveaways_ended(guild_id: int):
 def create_giveaway(guild_id: int):
     if not is_bot_ready():
         return jsonify(success=False, error="Service not ready"), 503
-    _, pool, err = _require_guild_perm_and_pool(guild_id)
+    user_id, pool, err = _require_guild_perm_and_pool(guild_id)
     if err:
         return err
     payload = request.get_json(silent=True) or {}
@@ -5493,7 +5493,8 @@ def create_giveaway(guild_id: int):
         prize = (payload.get("prize") or "").strip()
         winners = int(payload.get("winners") or 1)
         duration_seconds = int(payload.get("duration_seconds") or 0)
-        ends_at = _parse_unix_timestamp(payload.get("ends_at"))
+        raw_ends_at = payload.get("ends_at")
+        ends_at = _parse_unix_timestamp(raw_ends_at) if raw_ends_at is not None else 0
         role_name = (payload.get("role_name") or None)
         level = payload.get("level")
         level = int(level) if level is not None else None
@@ -5505,6 +5506,7 @@ def create_giveaway(guild_id: int):
         return jsonify(success=False, error="channel_id and prize required"), 400
     req = {
         "guild_id": guild_id,
+        "creator_id": int(user_id),
         "channel_id": channel_id,
         "prize": prize,
         "winners": winners,
@@ -5597,16 +5599,19 @@ def get_giveaway_detail(guild_id: int, message_id: int):
         if not row:
             return jsonify(success=False, error="Not found"), 404
         data = {
+            "id": str(row[2]),
             "guild_id": str(row[0]),
             "channel_id": str(row[1]),
             "message_id": str(row[2]),
             "prize": row[3],
             "winners": int(row[4]),
+            "winner_count": int(row[4]),
             "ends_at": int(row[5]),
             "ended": bool(int(row[6])),
             "entries": int(cnt),
+            "participant_count": int(cnt),
         }
-        return jsonify(success=True, data=data), 200
+        return jsonify(success=True, giveaway=data), 200
     except Exception:
         logger.exception("Failed to fetch giveaway detail for guild %s", guild_id)
         return jsonify(success=False, error="Failed to load"), 500

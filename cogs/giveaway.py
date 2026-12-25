@@ -44,7 +44,64 @@ def _to_int_or_none(v) -> Optional[int]:
 
 
 
+def build_giveaway_embed(
+    guild: discord.Guild,
+    creator: Optional[discord.abc.User],
+    prize: str,
+    winners: int,
+    end_dt: datetime,
+    participant_count: int = 0,
+    role_name: Optional[str] = None,
+    level: Optional[int] = None,
+    messages_required: Optional[int] = None,
+) -> discord.Embed:
+    """Erzeugt das einheitliche öffentliche Astra-Gewinnspiel-Embed."""
+    req_parts = []
+    if role_name:
+        req_parts.append(
+            f"<:Astra_punkt:1141303896745201696> Du benötigst die Rolle **{role_name}**, um teilzunehmen."
+        )
+    if level is not None:
+        req_parts.append(
+            f"<:Astra_punkt:1141303896745201696> Du musst mindestens Level: **{int(level)}** sein, um teilzunehmen."
+        )
+    if messages_required is not None:
+        req_parts.append(
+            f"<:Astra_punkt:1141303896745201696> Du musst mindestens **{int(messages_required)}** Nachrichten schreiben, um teilzunehmen."
+        )
+    req_block = ("\n" + "\n".join(req_parts)) if req_parts else ""
+
+    creator_mention = getattr(creator, "mention", None) or "Astra Dashboard"
+    embed = discord.Embed(
+        title=" ",
+        description=(
+            f"🏆 Preis: {prize}\n"
+            "`🤖` [Astra Einladen](https://discord.com/oauth2/authorize?client_id=1113403511045107773&permissions=2255511571262711&integration_type=0&scope=bot+applications.commands)\n\n"
+            "<:Astra_info:1141303860556738620> » __**Informationen:**__\n"
+            f"<:Astra_arrow:1141303823600717885> Erstellt von {creator_mention}\n"
+            f"<:Astra_arrow:1141303823600717885> **{int(winners)}** Gewinner\n"
+            f"<:Astra_arrow:1141303823600717885> Gewinnspiel endet {discord.utils.format_dt(end_dt, 'R')}\n"
+            f"<:Astra_arrow:1141303823600717885> **{int(participant_count)}** Teilnehmer\n\n"
+            "<:Astra_settings:1141303908778639490> » __**Anforderungen:**__\n"
+            "<:Astra_arrow:1141303823600717885> **Klicke** unten auf den **Button**, um teilzunehmen."
+            f"{req_block}"
+        ),
+        colour=get_current_colour(),
+    )
+    if guild.icon:
+        embed.set_thumbnail(url=guild.icon.url)
+        embed.set_footer(text="Viel Erfolg 🍀", icon_url=guild.icon.url)
+    else:
+        embed.set_footer(text="Viel Erfolg 🍀")
+    return embed
+
+
+
 # ------------------------- Giveaway End-Timer -------------------------
+# Verhindert, dass Timer und manuelles Beenden dasselbe Giveaway gleichzeitig auslosen.
+_ENDING_GIVEAWAYS: set[int] = set()
+
+
 async def gwtimes(bot: commands.Bot, when: datetime, messageid: int):
     """Wartet bis 'when' und beendet dann das Giveaway (messageid)."""
     await bot.wait_until_ready()
@@ -52,6 +109,10 @@ async def gwtimes(bot: commands.Bot, when: datetime, messageid: int):
         await discord.utils.sleep_until(when=when)
     except asyncio.CancelledError:
         return
+
+    while int(messageid) in _ENDING_GIVEAWAYS:
+        await asyncio.sleep(0.1)
+    _ENDING_GIVEAWAYS.add(int(messageid))
 
     try:
         async with bot.pool.acquire() as conn:
@@ -63,7 +124,7 @@ async def gwtimes(bot: commands.Bot, when: datetime, messageid: int):
                 result = await cur.fetchall()
 
                 await cur.execute(
-                    "SELECT ended, prize, winners, entrys, time, guildID, channelID "
+                    "SELECT ended, prize, winners, entrys, time, guildID, channelID, role, role_name, level, messages_required "
                     "FROM giveaway_active WHERE messageID = %s",
                     (messageid,),
                 )
@@ -71,7 +132,10 @@ async def gwtimes(bot: commands.Bot, when: datetime, messageid: int):
                 if not row:
                     return
 
-                ended, prize, winners, entrys, time_unix, guildID, channelID = row
+                (
+                    ended, prize, winners, entrys, time_unix, guildID, channelID,
+                    role_raw, role_name_raw, level_raw, messages_raw,
+                ) = row
 
                 if int(ended) == 1:
                     return
@@ -109,8 +173,55 @@ async def gwtimes(bot: commands.Bot, when: datetime, messageid: int):
 
                 end_dt = datetime.fromtimestamp(int(time_unix), tz=timezone.utc)
 
+                # Teilnahmebedingungen beim Auslosen erneut prüfen. Bereits gespeicherte
+                # Teilnahmen bleiben erhalten, damit ein späterer Reroll möglich ist.
+                role_id = _to_int_or_none(role_raw)
+                level_req = _to_int_or_none(level_raw)
+                messages_required = _to_int_or_none(messages_raw)
+                role_name = str(role_name_raw).strip() if role_name_raw else None
+                target_role = guild.get_role(role_id) if role_id else None
+                if target_role is None and role_name:
+                    target_role = discord.utils.find(
+                        lambda role: role.name.casefold() == role_name.casefold(),
+                        guild.roles,
+                    )
+
+                valid_entries = []
+                for entry in result:
+                    user_id = int(entry[2])
+                    member = guild.get_member(user_id)
+                    if member is None:
+                        try:
+                            member = await guild.fetch_member(user_id)
+                        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                            continue
+                    if (role_id or role_name) and (target_role is None or target_role not in member.roles):
+                        continue
+                    if level_req is not None:
+                        await cur.execute(
+                            "SELECT user_level FROM levelsystem WHERE client_id=%s AND guild_id=%s",
+                            (user_id, int(guildID)),
+                        )
+                        level_row = await cur.fetchone()
+                        if not level_row or int(level_row[0] or 0) < level_req:
+                            continue
+                    if messages_required is not None:
+                        await cur.execute(
+                            "SELECT count FROM user_message_counts WHERE guildID=%s AND userID=%s",
+                            (int(guildID), user_id),
+                        )
+                        message_row = await cur.fetchone()
+                        # Wenn der globale Nachrichten-Counter bereits bereinigt wurde,
+                        # gilt die zuvor erfolgreich geprüfte Teilnahme weiterhin.
+                        if message_row and int(message_row[0] or 0) < messages_required:
+                            continue
+                    valid_entries.append(entry)
+
+                result = valid_entries
+                entrys = len(result)
+
                 if not result:
-                    # niemand teilgenommen
+                    # niemand teilgenommen oder niemand erfüllt die Anforderungen
                     embed = discord.Embed(
                         title=" ",
                         description=(
@@ -211,8 +322,8 @@ async def gwtimes(bot: commands.Bot, when: datetime, messageid: int):
                     (1, guild.id, channel.id, messageid),
                 )
                 await cur.execute("DELETE FROM giveway_ids WHERE messageID = %s", (messageid,))
-                await cur.execute("DELETE FROM giveaway_entrys WHERE messageID = %s", (messageid,))
 
+                # Teilnehmer bleiben gespeichert, damit nach dem Ende ein Reroll möglich ist.
                 # Wenn KEIN anderes aktives Gewinnspiel mehr in der Guild läuft -> Message-Counts löschen
                 await cur.execute("SELECT 1 FROM giveaway_active WHERE guildID = %s AND ended = 0 LIMIT 1", (guild.id,))
                 still_active = await cur.fetchone()
@@ -222,6 +333,8 @@ async def gwtimes(bot: commands.Bot, when: datetime, messageid: int):
         raise
     except Exception as e:
         logging.exception(f"[Giveaway] Unerwarteter Fehler im gwtimes Task (messageid={messageid}): {e}")
+    finally:
+        _ENDING_GIVEAWAYS.discard(int(messageid))
 
 
 # --------------------------- Button View ---------------------------
@@ -484,49 +597,17 @@ class Giveaway(app_commands.Group):
                 role_id = rolle.id if rolle else None
                 role_name = rolle.name if rolle else None
 
-                req_parts = []
-
-                if role_name or role_id:
-                    display_role = role_name
-                    req_parts.append(
-                        f"<:Astra_punkt:1141303896745201696> Du benötigst die Rolle **{display_role}**, um teilzunehmen."
-                    )
-
-                if level is not None:
-                    lvl_val = int(level)
-                    req_parts.append(
-                        f"<:Astra_punkt:1141303896745201696> Du musst mindestens Level: **{lvl_val}** sein, um teilzunehmen."
-                    )
-
-                if msgs_req is not None:
-                    msgs_val = int(msgs_req)
-                    req_parts.append(
-                        f"<:Astra_punkt:1141303896745201696> Du musst mindestens **{msgs_val}** Nachrichten schreiben, um teilzunehmen."
-                    )
-
-                req_block = ("\n" + "\n".join(req_parts)) if req_parts else ""
-
-                embed = discord.Embed(
-                    title=" ",
-                    description=(
-                        f"🏆 Preis: {preis}\n"
-                        "`🤖` [Astra Einladen](https://discord.com/oauth2/authorize?client_id=1113403511045107773&permissions=2255511571262711&integration_type=0&scope=bot+applications.commands)\n\n"
-                        "<:Astra_info:1141303860556738620> » __**Informationen:**__\n"
-                        f"<:Astra_arrow:1141303823600717885> Erstellt von {interaction.user.mention}\n"
-                        f"<:Astra_arrow:1141303823600717885> **{gewinner}** Gewinner\n"
-                        f"<:Astra_arrow:1141303823600717885> Gewinnspiel endet {discord.utils.format_dt(t2, 'R')}\n"
-                        f"<:Astra_arrow:1141303823600717885> **0** Teilnehmer\n\n"
-                        "<:Astra_settings:1141303908778639490> » __**Anforderungen:**__\n"
-                        "<:Astra_arrow:1141303823600717885> **Klicke** unten auf den **Button** um teilzunehmen."
-                        f"{req_block}"
-                    ),
-                    colour=get_current_colour(),
+                embed = build_giveaway_embed(
+                    guild=interaction.guild,
+                    creator=interaction.user,
+                    prize=preis,
+                    winners=gewinner,
+                    end_dt=t2,
+                    participant_count=0,
+                    role_name=role_name,
+                    level=level,
+                    messages_required=msgs_req,
                 )
-                if interaction.guild and interaction.guild.icon:
-                    embed.set_thumbnail(url=interaction.guild.icon.url)
-                    embed.set_footer(text="Viel Erfolg 🍀", icon_url=interaction.guild.icon.url)
-                else:
-                    embed.set_footer(text="Viel Erfolg 🍀")
 
                 msg = await kanal.send("🎉 **Neues Gewinnspiel** 🎉", embed=embed, view=GiveawayButton(self.bot))
 
@@ -553,9 +634,11 @@ class Giveaway(app_commands.Group):
                     ),
                 )
 
-                await cur.execute("SELECT gwID FROM giveway_ids WHERE guildID = %s", (interaction.guild.id,))
-                rows = await cur.fetchall()
-                new_gw_id = (len(rows) + 1) if rows else 1
+                await cur.execute(
+                    "SELECT COALESCE(MAX(gwID), 0) + 1 FROM giveway_ids WHERE guildID = %s",
+                    (interaction.guild.id,),
+                )
+                new_gw_id = int((await cur.fetchone())[0] or 1)
                 await cur.execute(
                     "INSERT INTO giveway_ids (guildID, gwID, messageID) VALUES (%s, %s, %s)",
                     (interaction.guild.id, new_gw_id, msg.id),
@@ -775,8 +858,8 @@ class Giveaway(app_commands.Group):
                         (1, guildID, channelID, messageid),
                     )
                     await cur.execute("DELETE FROM giveway_ids WHERE messageID = %s", (messageid,))
-                    await cur.execute("DELETE FROM giveaway_entrys WHERE messageID = %s", (messageid,))
 
+                    # Teilnahmen für spätere erneute Auslosungen behalten.
                     # Falls kein weiteres aktives Gewinnspiel -> Counts löschen
                     await cur.execute("SELECT 1 FROM giveaway_active WHERE guildID = %s AND ended = 0 LIMIT 1", (interaction.guild.id,))
                     still_active = await cur.fetchone()

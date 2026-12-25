@@ -1992,31 +1992,38 @@ class BotIPC:
         if not self._auth(request):
             return web.json_response({"success": False, "code": "unauthorized"}, status=401)
         data = await self._json(request)
+        msg = None
         try:
             guild_id = int(data.get("guild_id"))
             channel_id = int(data.get("channel_id"))
-            prize = (data.get("prize") or "").strip()
+            creator_id = int(data.get("creator_id") or 0)
+            prize = str(data.get("prize") or "").strip()
             winners = int(data.get("winners") or 1)
             duration_seconds = int(data.get("duration_seconds") or 0)
             ends_at_ts = int(data.get("ends_at") or 0)
-            role_name = (data.get("role_name") or None)
+            role_name = str(data.get("role_name") or "").strip() or None
             level_req = data.get("level")
             level_req = int(level_req) if level_req is not None else None
             messages_required = data.get("messages_required")
             messages_required = int(messages_required) if messages_required is not None else None
-            if not guild_id or not channel_id or not prize:
+
+            if not guild_id or not channel_id or not prize or not 1 <= winners <= 20:
                 return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
-
-            from cogs.giveaway import GiveawayButton, gwtimes
-
-            g = self.bot.get_guild(guild_id)
-            if g is None:
-                return web.json_response({"success": False, "code": "guild_not_found"}, status=404)
-            ch = g.get_channel(channel_id)
-            if ch is None:
-                return web.json_response({"success": False, "code": "channel_not_found"}, status=404)
+            if level_req is not None and level_req < 1:
+                return web.json_response({"success": False, "code": "invalid_level"}, status=400)
+            if messages_required is not None and messages_required < 1:
+                return web.json_response({"success": False, "code": "invalid_messages_required"}, status=400)
 
             from datetime import datetime, timedelta, timezone
+            from cogs.giveaway import GiveawayButton, build_giveaway_embed, gwtimes
+
+            guild = self.bot.get_guild(guild_id)
+            if guild is None:
+                return web.json_response({"success": False, "code": "guild_not_found"}, status=404)
+            channel = guild.get_channel(channel_id)
+            if channel is None or not isinstance(channel, discord.TextChannel):
+                return web.json_response({"success": False, "code": "channel_not_found"}, status=404)
+
             now = datetime.now(timezone.utc)
             if ends_at_ts > 0:
                 end_dt = datetime.fromtimestamp(ends_at_ts, tz=timezone.utc)
@@ -2024,36 +2031,81 @@ class BotIPC:
                 end_dt = now + timedelta(seconds=duration_seconds)
             else:
                 return web.json_response({"success": False, "code": "invalid_time"}, status=400)
+            if end_dt <= now:
+                return web.json_response({"success": False, "code": "end_time_must_be_future"}, status=400)
 
-            embed = discord.Embed(title="🎉 Gewinnspiel", description=f"Preis: **{prize}**")
-            embed.add_field(name="Gewinner", value=str(winners))
-            embed.add_field(name="Endet", value=discord.utils.format_dt(end_dt, style='R'))
-            view = GiveawayButton(self.bot)
-            msg = await ch.send("🎉 **Neues Gewinnspiel** 🎉", embed=embed, view=view)
+            creator = guild.get_member(creator_id) if creator_id else None
+            if creator is None and creator_id:
+                creator = self.bot.get_user(creator_id)
 
-            async with self.bot.pool.acquire() as conn:
-                async with conn.cursor() as cur:
-                    await cur.execute(
-                        "INSERT INTO giveaway_active (guildID, creatorID, channelID, entrys, messageID, prize, winners, time, role, level, messages_required, ended, role_name) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,0,%s)",
-                        (
-                            g.id,
-                            getattr(self.bot.user, "id", 0),
-                            ch.id,
-                            0,
-                            msg.id,
-                            prize,
-                            winners,
-                            int(end_dt.timestamp()),
-                            None,
-                            level_req,
-                            messages_required,
-                            role_name,
-                        ),
-                    )
+            embed = build_giveaway_embed(
+                guild=guild,
+                creator=creator,
+                prize=prize,
+                winners=winners,
+                end_dt=end_dt,
+                participant_count=0,
+                role_name=role_name,
+                level=level_req,
+                messages_required=messages_required,
+            )
+            msg = await channel.send(
+                "🎉 **Neues Gewinnspiel** 🎉",
+                embed=embed,
+                view=GiveawayButton(self.bot),
+            )
+
+            try:
+                async with self.bot.pool.acquire() as conn:
+                    async with conn.cursor() as cur:
+                        await cur.execute(
+                            """
+                            INSERT INTO giveaway_active
+                                (guildID, creatorID, channelID, entrys, messageID, prize,
+                                 winners, time, role, role_name, level, messages_required, ended)
+                            VALUES (%s, %s, %s, 0, %s, %s, %s, %s, %s, %s, %s, %s, 0)
+                            """,
+                            (
+                                guild.id,
+                                creator_id or getattr(self.bot.user, "id", 0),
+                                channel.id,
+                                msg.id,
+                                prize,
+                                winners,
+                                int(end_dt.timestamp()),
+                                "Not Set",
+                                role_name,
+                                level_req,
+                                messages_required,
+                            ),
+                        )
+                        await cur.execute(
+                            "SELECT COALESCE(MAX(gwID), 0) + 1 FROM giveway_ids WHERE guildID = %s",
+                            (guild.id,),
+                        )
+                        next_gw_id = int((await cur.fetchone())[0] or 1)
+                        await cur.execute(
+                            "INSERT INTO giveway_ids (guildID, gwID, messageID) VALUES (%s, %s, %s)",
+                            (guild.id, next_gw_id, msg.id),
+                        )
+                    await conn.commit()
+            except Exception:
+                try:
+                    await msg.delete()
+                except Exception:
+                    logger.exception("Could not remove giveaway message after database failure")
+                raise
 
             self.bot.loop.create_task(gwtimes(self.bot, end_dt, msg.id))
-
-            return web.json_response({"success": True, "message_id": str(msg.id), "channel_id": str(ch.id), "ends_at": int(end_dt.timestamp())}, status=200)
+            return web.json_response(
+                {
+                    "success": True,
+                    "message_id": str(msg.id),
+                    "channel_id": str(channel.id),
+                    "ends_at": int(end_dt.timestamp()),
+                },
+                status=200,
+            )
         except Exception:
             logger.exception("IPC giveaway create failed")
             return web.json_response({"success": False, "code": "create_failed"}, status=500)
@@ -2065,23 +2117,34 @@ class BotIPC:
         try:
             guild_id = int(data.get("guild_id"))
             message_id = int(data.get("message_id"))
-            g = self.bot.get_guild(guild_id)
-            if g is None:
-                return web.json_response({"success": False, "code": "guild_not_found"}, status=404)
             async with self.bot.pool.acquire() as conn:
                 async with conn.cursor() as cur:
-                    await cur.execute("UPDATE giveaway_active SET ended=1 WHERE messageID=%s AND guildID=%s", (message_id, guild_id))
-            for ch in g.text_channels:
-                try:
-                    msg = await ch.fetch_message(message_id)
-                    if msg:
-                        try:
-                            await msg.edit(content="`❌` Giveaway Ended `❌`", view=None)
-                        except Exception:
-                            pass
-                        break
-                except Exception:
-                    continue
+                    await cur.execute(
+                        "SELECT ended FROM giveaway_active WHERE messageID=%s AND guildID=%s",
+                        (message_id, guild_id),
+                    )
+                    row = await cur.fetchone()
+            if not row:
+                return web.json_response({"success": False, "code": "not_found"}, status=404)
+            if int(row[0]):
+                return web.json_response({"success": False, "code": "already_ended"}, status=409)
+
+            from datetime import datetime, timezone
+            from cogs.giveaway import gwtimes
+
+            # Derselbe Abschlussablauf wie beim automatischen Timer:
+            # Gewinnerauslosung, DMs und finales Astra-Embed.
+            await gwtimes(self.bot, datetime.now(timezone.utc), message_id)
+
+            async with self.bot.pool.acquire() as conn:
+                async with conn.cursor() as cur:
+                    await cur.execute(
+                        "SELECT ended FROM giveaway_active WHERE messageID=%s AND guildID=%s",
+                        (message_id, guild_id),
+                    )
+                    final_row = await cur.fetchone()
+            if not final_row or not int(final_row[0]):
+                return web.json_response({"success": False, "code": "end_failed"}, status=500)
             return web.json_response({"success": True}, status=200)
         except Exception:
             logger.exception("IPC giveaway end failed")
@@ -2096,8 +2159,32 @@ class BotIPC:
             message_id = int(data.get("message_id"))
             async with self.bot.pool.acquire() as conn:
                 async with conn.cursor() as cur:
-                    await cur.execute("UPDATE giveaway_active SET ended=1 WHERE messageID=%s AND guildID=%s", (message_id, guild_id))
+                    await cur.execute(
+                        "SELECT channelID, ended FROM giveaway_active WHERE messageID=%s AND guildID=%s",
+                        (message_id, guild_id),
+                    )
+                    row = await cur.fetchone()
+                    if not row:
+                        return web.json_response({"success": False, "code": "not_found"}, status=404)
+                    channel_id, ended = int(row[0]), bool(row[1])
+                    if ended:
+                        return web.json_response({"success": False, "code": "already_ended"}, status=409)
+                    await cur.execute(
+                        "UPDATE giveaway_active SET ended=1 WHERE messageID=%s AND guildID=%s",
+                        (message_id, guild_id),
+                    )
+                    await cur.execute("DELETE FROM giveway_ids WHERE messageID=%s", (message_id,))
                     await cur.execute("DELETE FROM giveaway_entrys WHERE messageID=%s", (message_id,))
+                await conn.commit()
+
+            guild = self.bot.get_guild(guild_id)
+            channel = guild.get_channel(channel_id) if guild else None
+            if channel:
+                try:
+                    message = await channel.fetch_message(message_id)
+                    await message.edit(content="`🚫` Gewinnspiel abgebrochen `🚫`", view=None)
+                except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                    logger.warning("Could not update canceled giveaway message %s", message_id)
             return web.json_response({"success": True}, status=200)
         except Exception:
             logger.exception("IPC giveaway cancel failed")
@@ -2112,26 +2199,118 @@ class BotIPC:
             message_id = int(data.get("message_id"))
             async with self.bot.pool.acquire() as conn:
                 async with conn.cursor() as cur:
-                    await cur.execute("SELECT winners, channelID FROM giveaway_active WHERE messageID=%s AND guildID=%s", (message_id, guild_id))
+                    await cur.execute(
+                        """
+                        SELECT channelID, prize, winners, time, ended, role, role_name,
+                               level, messages_required
+                        FROM giveaway_active WHERE messageID=%s AND guildID=%s
+                        """,
+                        (message_id, guild_id),
+                    )
                     row = await cur.fetchone()
                     if not row:
                         return web.json_response({"success": False, "code": "not_found"}, status=404)
-                    winners, channel_id = int(row[0]), int(row[1])
-                    await cur.execute("SELECT userID FROM giveaway_entrys WHERE messageID=%s", (message_id,))
-                    users = [int(r[0]) for r in await cur.fetchall()]
+                    channel_id, prize, winners, end_ts, ended, role_raw, role_name, level_raw, messages_raw = row
+                    if not int(ended):
+                        return web.json_response({"success": False, "code": "still_active"}, status=409)
+                    await cur.execute(
+                        "SELECT userID FROM giveaway_entrys WHERE messageID=%s AND guildID=%s",
+                        (message_id, guild_id),
+                    )
+                    participant_ids = [int(item[0]) for item in await cur.fetchall()]
+
+            guild = self.bot.get_guild(guild_id)
+            if guild is None:
+                return web.json_response({"success": False, "code": "guild_not_found"}, status=404)
+
+            from datetime import datetime, timezone
+            from cogs.giveaway import _to_int_or_none
+            role_id = _to_int_or_none(role_raw)
+            level_req = _to_int_or_none(level_raw)
+            messages_required = _to_int_or_none(messages_raw)
+            target_role = guild.get_role(role_id) if role_id else None
+            if target_role is None and role_name:
+                target_role = discord.utils.find(
+                    lambda role: role.name.casefold() == str(role_name).casefold(),
+                    guild.roles,
+                )
+
+            valid_ids = []
+            async with self.bot.pool.acquire() as conn:
+                async with conn.cursor() as cur:
+                    for user_id in participant_ids:
+                        member = guild.get_member(user_id)
+                        if member is None:
+                            try:
+                                member = await guild.fetch_member(user_id)
+                            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                                continue
+                        if (role_id or role_name) and (target_role is None or target_role not in member.roles):
+                            continue
+                        if level_req is not None:
+                            await cur.execute(
+                                "SELECT user_level FROM levelsystem WHERE client_id=%s AND guild_id=%s",
+                                (user_id, guild_id),
+                            )
+                            level_row = await cur.fetchone()
+                            if not level_row or int(level_row[0] or 0) < level_req:
+                                continue
+                        if messages_required is not None:
+                            await cur.execute(
+                                "SELECT count FROM user_message_counts WHERE guildID=%s AND userID=%s",
+                                (guild_id, user_id),
+                            )
+                            messages_row = await cur.fetchone()
+                            if messages_row and int(messages_row[0] or 0) < messages_required:
+                                continue
+                        valid_ids.append(user_id)
+
+            if not valid_ids:
+                return web.json_response({"success": False, "code": "no_valid_entries"}, status=400)
+
             import random
-            if not users:
-                return web.json_response({"success": False, "code": "no_entries"}, status=400)
-            chosen = random.sample(users, k=min(winners, len(users)))
-            g = self.bot.get_guild(guild_id)
-            ch = g.get_channel(channel_id) if g else None
-            try:
-                if ch:
-                    mentions = " ".join(f"<@{uid}>" for uid in chosen)
-                    await ch.send(f"🎉 Neue Gewinner (Reroll): {mentions}")
-            except Exception:
-                pass
-            return web.json_response({"success": True, "winners": [str(u) for u in chosen]}, status=200)
+            chosen = random.sample(valid_ids, k=min(int(winners), len(valid_ids)))
+            channel = guild.get_channel(int(channel_id))
+            if channel is None:
+                return web.json_response({"success": False, "code": "channel_not_found"}, status=404)
+
+            mentions = []
+            for user_id in chosen:
+                user = self.bot.get_user(user_id)
+                if user is None:
+                    try:
+                        user = await self.bot.fetch_user(user_id)
+                    except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                        user = None
+                if user is None:
+                    continue
+                mentions.append(user.mention)
+                try:
+                    end_dt = datetime.fromtimestamp(int(end_ts), tz=timezone.utc)
+                    dm_embed = discord.Embed(
+                        title=" ",
+                        description=(
+                            f"🏆 Preis: {prize}\n"
+                            "`🤖` [Astra Einladen](https://discord.com/oauth2/authorize?client_id=1113403511045107773&permissions=2255511571262711&integration_type=0&scope=bot+applications.commands)\n\n"
+                            f"`🎉` Du hast ein Gewinnspiel auf [{guild.name}](https://discord.com/channels/{guild_id}/{channel_id}/{message_id}) gewonnen.\n"
+                            f"`⏰` Das Gewinnspiel endete {discord.utils.format_dt(end_dt, 'R')}"
+                        ),
+                        colour=discord.Colour.yellow(),
+                    )
+                    if guild.icon:
+                        dm_embed.set_thumbnail(url=guild.icon.url)
+                    await user.send(
+                        "<:Astra_herz:1141303857855594527> **Du hast ein Gewinnspiel gewonnen! Herzlichen Glückwunsch.**",
+                        embed=dm_embed,
+                    )
+                except (discord.Forbidden, discord.HTTPException):
+                    pass
+
+            if mentions:
+                await channel.send(
+                    f"<:Astra_gw1:1141303852889550928> Neue Gewinner (Reroll): {', '.join(mentions)}"
+                )
+            return web.json_response({"success": True, "winners": [str(uid) for uid in chosen]}, status=200)
         except Exception:
             logger.exception("IPC giveaway reroll failed")
             return web.json_response({"success": False, "code": "reroll_failed"}, status=500)
@@ -2146,19 +2325,42 @@ class BotIPC:
             async with self.bot.pool.acquire() as conn:
                 async with conn.cursor() as cur:
                     if include_ended:
-                        await cur.execute("SELECT guildID, channelID, messageID, prize, winners, time, ended FROM giveaway_active WHERE guildID=%s ORDER BY time DESC", (guild_id,))
+                        await cur.execute(
+                            """
+                            SELECT ga.guildID, ga.channelID, ga.messageID, ga.prize,
+                                   ga.winners, ga.time, ga.ended,
+                                   (SELECT COUNT(*) FROM giveaway_entrys ge WHERE ge.messageID=ga.messageID)
+                            FROM giveaway_active ga
+                            WHERE ga.guildID=%s AND ga.ended=1
+                            ORDER BY ga.time DESC
+                            """,
+                            (guild_id,),
+                        )
                     else:
-                        await cur.execute("SELECT guildID, channelID, messageID, prize, winners, time, ended FROM giveaway_active WHERE guildID=%s AND ended=0 ORDER BY time ASC", (guild_id,))
+                        await cur.execute(
+                            """
+                            SELECT ga.guildID, ga.channelID, ga.messageID, ga.prize,
+                                   ga.winners, ga.time, ga.ended,
+                                   (SELECT COUNT(*) FROM giveaway_entrys ge WHERE ge.messageID=ga.messageID)
+                            FROM giveaway_active ga
+                            WHERE ga.guildID=%s AND ga.ended=0
+                            ORDER BY ga.time ASC
+                            """,
+                            (guild_id,),
+                        )
                     rows = await cur.fetchall()
             data_out = [
                 {
+                    "id": str(r[2]),
                     "guild_id": str(r[0]),
                     "channel_id": str(r[1]),
                     "message_id": str(r[2]),
                     "prize": r[3],
                     "winners": int(r[4]),
+                    "winner_count": int(r[4]),
                     "ends_at": int(r[5]),
                     "ended": bool(int(r[6])),
+                    "participant_count": int(r[7] or 0),
                 } for r in rows
             ]
             return web.json_response({"success": True, "giveaways": data_out}, status=200)
