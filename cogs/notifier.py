@@ -1,4 +1,5 @@
 import logging
+import asyncio
 import os
 import html
 import re
@@ -34,6 +35,7 @@ TWITCH_CLIENT_ID = os.getenv("TWITCH_CLIENT_ID", "")
 TWITCH_CLIENT_SECRET = os.getenv("TWITCH_CLIENT_SECRET", "")
 TWITCH_TOKEN_URL = "https://id.twitch.tv/oauth2/token"
 TWITCH_STREAMS_URL = "https://api.twitch.tv/helix/streams?user_login={login}"
+TWITCH_USERS_URL = "https://api.twitch.tv/helix/users"
 TWITCH_CHANNEL_URL = "https://twitch.tv/{login}"
 
 
@@ -221,6 +223,56 @@ class Notifier(commands.Cog):
                 (str(guild_id), platform, str(channel_id), content_id),
             )
             return cur.rowcount
+
+    async def update_subscription(
+        self,
+        guild_id: int,
+        platform: str,
+        old_channel_id: int,
+        old_content_id: str,
+        new_channel_id: int,
+        new_content_id: str,
+        ping_role_id: Optional[int],
+    ) -> bool:
+        """Aktualisiert ein bestehendes Abo inklusive Zielkanal und Ping-Rolle."""
+        async with self.pool.acquire() as conn, conn.cursor() as cur:
+            await cur.execute(
+                """
+                UPDATE subscriptions
+                   SET last_item_id = IF(content_id <> %s, NULL, last_item_id),
+                       last_sent_at = IF(content_id <> %s, NULL, last_sent_at),
+                       discord_channel_id = %s,
+                       content_id = %s,
+                       ping_role_id = %s
+                 WHERE guild_id = %s
+                   AND platform = %s
+                   AND discord_channel_id = %s
+                   AND content_id = %s
+                """,
+                (
+                    new_content_id,
+                    new_content_id,
+                    str(new_channel_id),
+                    new_content_id,
+                    ping_role_id,
+                    str(guild_id),
+                    platform,
+                    str(old_channel_id),
+                    old_content_id,
+                ),
+            )
+            if cur.rowcount:
+                return True
+            await cur.execute(
+                """
+                SELECT 1 FROM subscriptions
+                 WHERE guild_id = %s AND platform = %s
+                   AND discord_channel_id = %s AND content_id = %s
+                 LIMIT 1
+                """,
+                (str(guild_id), platform, str(new_channel_id), new_content_id),
+            )
+            return await cur.fetchone() is not None
 
     async def set_enabled(self, guild_id: int, platform: str, enabled: bool):
         async with self.pool.acquire() as conn, conn.cursor() as cur:
@@ -423,6 +475,31 @@ class Notifier(commands.Cog):
         except Exception:
             return None
 
+    async def _get_twitch_display_name(self, login: str) -> Optional[str]:
+        """Löst den Twitch-Login in den öffentlichen Display-Namen auf."""
+        try:
+            token = await self._get_twitch_token()
+            headers = {
+                "Client-Id": TWITCH_CLIENT_ID,
+                "Authorization": f"Bearer {token}",
+            }
+            async with self.http.get(
+                TWITCH_USERS_URL,
+                params={"login": login},
+                headers=headers,
+            ) as response:
+                if response.status != 200:
+                    logging.info("[Notifier] Twitch users lookup fehlgeschlagen: %s", response.status)
+                    return None
+                data = await response.json()
+            users = data.get("data", [])
+            if not users:
+                return None
+            return users[0].get("display_name") or users[0].get("login") or None
+        except Exception as exc:
+            logging.debug("[Notifier] Twitch-Namensauflösung fehlgeschlagen für %s: %s", login, exc)
+            return None
+
     async def resolve_channel_name(self, platform: str, content_id: str) -> str:
         """Ermittelt den Anzeigenamen eines Abos. Fallback: content_id."""
         platform = (platform or "").lower()
@@ -443,8 +520,7 @@ class Notifier(commands.Cog):
         if platform == "youtube":
             name = await self._get_youtube_channel_title(content_id)
         elif platform == "twitch":
-            # Reuse bestehender Integration: wir kennen keinen dedizierten "users"-Abruf -> login als Name
-            name = content_id
+            name = await self._get_twitch_display_name(content_id)
         # Fallback
         out = name or content_id
         # 6 Stunden cachen, um unnötige API-Calls zu vermeiden
@@ -767,66 +843,258 @@ class Notifier(commands.Cog):
         return self._twitch_token
 
 
+# ---------------------------------------------------------------------------
+# Discord UI – übersichtliche Verwaltung für YouTube und Twitch
+# ---------------------------------------------------------------------------
+
+def _subscription_key(row) -> Tuple[str, str, str]:
+    platform, content_id, channel_id = row[0], str(row[1]), str(row[2])
+    return platform, str(channel_id), content_id
+
+
+def _is_valid_twitch_login(value: str) -> bool:
+    return bool(re.fullmatch(r"[A-Za-z0-9_]{4,25}", value or ""))
+
+
+async def _require_manage_guild(interaction: discord.Interaction) -> bool:
+    member = interaction.user
+    permissions = getattr(member, "guild_permissions", None)
+    if permissions and permissions.manage_guild:
+        return True
+    if not interaction.response.is_done():
+        await interaction.response.send_message(
+            "Für Änderungen am Notifier benötigst du die Berechtigung **Server verwalten**.",
+            ephemeral=True,
+        )
+    else:
+        await interaction.followup.send(
+            "Für Änderungen am Notifier benötigst du die Berechtigung **Server verwalten**.",
+            ephemeral=True,
+        )
+    return False
+
+
 class NotifierAddModal(discord.ui.Modal):
-    def __init__(self, view: "NotifierPanelView"):
-        super().__init__(title=f"{view.platform_label} abonnieren", timeout=300)
-        self.panel = view
+    """Modal nur für die plattformspezifische Kennung. Channel/Role werden im Panel gewählt."""
+
+    def __init__(self, panel: "NotifierPanelView"):
+        super().__init__(title=f"{panel.platform_label} hinzufügen", timeout=300)
+        self.panel = panel
         self.content_input = discord.ui.TextInput(
-            label="YouTube-Kanal-ID / Handle" if view.platform == "youtube" else "Twitch-Kanalname",
-            placeholder="UC… oder @handle" if view.platform == "youtube" else "kanalname",
+            label="YouTube-Kanal-ID, Handle oder URL" if panel.platform == "youtube" else "Twitch-Kanalname",
+            placeholder="UC… / @handle / youtube.com/@…"
+            if panel.platform == "youtube"
+            else "z. B. shroud",
             max_length=255,
             required=True,
         )
-        self.target_input = discord.ui.TextInput(
-            label="Discord-Zielkanal-ID",
-            placeholder="ID des Textkanals",
-            max_length=22,
-            required=True,
-        )
-        self.role_input = discord.ui.TextInput(
-            label="Ping-Rollen-ID (optional)",
-            placeholder="Leer lassen, wenn keine Rolle gepingt werden soll",
-            max_length=22,
-            required=False,
-        )
         self.add_item(self.content_input)
-        self.add_item(self.target_input)
-        self.add_item(self.role_input)
 
     async def on_submit(self, interaction: discord.Interaction):
-        cog = interaction.client.get_cog("Notifier")
-        if not isinstance(cog, Notifier) or interaction.guild is None:
-            return await interaction.response.send_message("Der Notifier ist gerade nicht verfügbar.", ephemeral=True)
+        if not await _require_manage_guild(interaction):
+            return
 
-        try:
-            target_id = int(str(self.target_input.value).strip())
-            role_raw = str(self.role_input.value).strip()
-            role_id = int(role_raw) if role_raw else None
-        except ValueError:
+        panel = self.panel
+        cog = panel.cog
+        if panel.selected_target_channel_id is None:
             return await interaction.response.send_message(
-                "Bitte gib gültige numerische Discord-IDs für Zielkanal und Rolle ein.", ephemeral=True
+                "Bitte wähle zuerst im Menü einen Discord-Zielkanal aus.",
+                ephemeral=True,
             )
 
-        target = interaction.guild.get_channel(target_id)
-        if target is None:
+        target = panel.guild.get_channel(panel.selected_target_channel_id)
+        if not isinstance(target, discord.TextChannel):
             try:
-                target = await interaction.guild.fetch_channel(target_id)
+                fetched = await panel.guild.fetch_channel(panel.selected_target_channel_id)
+                target = fetched if isinstance(fetched, discord.TextChannel) else None
             except (discord.NotFound, discord.Forbidden, discord.HTTPException):
                 target = None
-        if not isinstance(target, discord.TextChannel):
-            return await interaction.response.send_message("Der angegebene Zielkanal ist kein erreichbarer Textkanal.", ephemeral=True)
+        if target is None:
+            return await interaction.response.send_message(
+                "Der ausgewählte Zielkanal ist nicht mehr verfügbar. Bitte wähle einen anderen Kanal.",
+                ephemeral=True,
+            )
 
-        role = interaction.guild.get_role(role_id) if role_id else None
-        if role_id and role is None:
-            return await interaction.response.send_message("Die angegebene Ping-Rolle wurde auf diesem Server nicht gefunden.", ephemeral=True)
+        role = panel.guild.get_role(panel.selected_ping_role_id) if panel.selected_ping_role_id else None
+        if panel.selected_ping_role_id and role is None:
+            return await interaction.response.send_message(
+                "Die ausgewählte Ping-Rolle ist nicht mehr verfügbar. Bitte wähle sie erneut aus.",
+                ephemeral=True,
+            )
 
         raw_content = str(self.content_input.value).strip()
-        if self.panel.platform == "youtube":
-            content_id = await cog._resolve_youtube_channel_id(raw_content) or raw_content
+        if panel.platform == "youtube":
+            content_id = await cog._resolve_youtube_channel_id(raw_content)
+            if not content_id:
+                return await interaction.response.send_message(
+                    "Der YouTube-Kanal konnte nicht erkannt werden. Prüfe die Kanal-ID/URL und den YouTube-API-Key.",
+                    ephemeral=True,
+                )
         else:
-            content_id = raw_content.lstrip("@").lower()
+            login = raw_content.lstrip("@").strip().lower()
+            if not _is_valid_twitch_login(login):
+                return await interaction.response.send_message(
+                    "Bitte gib einen gültigen Twitch-Kanalnamen ein (4–25 Zeichen, Buchstaben, Zahlen und Unterstriche).",
+                    ephemeral=True,
+                )
+            content_id = login
 
-        await cog.subscribe(interaction.guild.id, self.panel.platform, target.id, content_id, role.id if role else None)
+        await cog.subscribe(
+            panel.guild.id,
+            panel.platform,
+            target.id,
+            content_id,
+            role.id if role else None,
+        )
+        panel.selected_subscription = (panel.platform, str(target.id), content_id)
+        panel.selected_target_channel_id = target.id
+        panel.selected_ping_role_id = role.id if role else None
+
+        await interaction.response.defer(ephemeral=True)
+        await panel.refresh()
+        await panel.update_message()
+        await interaction.followup.send(
+            f"✅ **{panel.platform_label}-Abo hinzugefügt.**\n"
+            f"Zielkanal: {target.mention}\n"
+            f"Ping-Rolle: {role.mention if role else 'Keine'}",
+            ephemeral=True,
+        )
+
+
+class NotifierEditModal(discord.ui.Modal):
+    """Bearbeitet Kennung; Zielkanal und Rolle kommen aus den Selects im Panel."""
+
+    def __init__(self, panel: "NotifierPanelView", row):
+        super().__init__(title=f"{panel.platform_label}-Abo bearbeiten", timeout=300)
+        self.panel = panel
+        self.row = row
+        current_content_id = str(row[1])
+        self.content_input = discord.ui.TextInput(
+            label="YouTube-Kanal-ID / Handle / URL" if panel.platform == "youtube" else "Twitch-Kanalname",
+            placeholder="Neue Kennung eingeben",
+            default=current_content_id,
+            max_length=255,
+            required=True,
+        )
+        self.add_item(self.content_input)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if not await _require_manage_guild(interaction):
+            return
+
+        panel = self.panel
+        old_platform, old_content_id, old_channel_id, old_role_id = self.row[:4]
+
+        target_id = panel.selected_target_channel_id or int(old_channel_id)
+        target = panel.guild.get_channel(target_id)
+        if not isinstance(target, discord.TextChannel):
+            try:
+                fetched = await panel.guild.fetch_channel(target_id)
+                target = fetched if isinstance(fetched, discord.TextChannel) else None
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                target = None
+        if target is None:
+            return await interaction.response.send_message(
+                "Der ausgewählte Zielkanal ist nicht mehr verfügbar.",
+                ephemeral=True,
+            )
+
+        # Wenn der Benutzer den Rollen-Select nicht berührt hat, bleibt die bisherige Rolle erhalten.
+        role_id = panel.selected_ping_role_id
+        role = panel.guild.get_role(role_id) if role_id else None
+        if role_id and role is None:
+            return await interaction.response.send_message(
+                "Die ausgewählte Ping-Rolle ist nicht mehr verfügbar.",
+                ephemeral=True,
+            )
+
+        raw_content = str(self.content_input.value).strip()
+        if panel.platform == "youtube":
+            new_content_id = await panel.cog._resolve_youtube_channel_id(raw_content)
+            if not new_content_id:
+                return await interaction.response.send_message(
+                    "Der YouTube-Kanal konnte nicht erkannt werden. Prüfe die Kanal-ID/URL und den YouTube-API-Key.",
+                    ephemeral=True,
+                )
+        else:
+            new_content_id = raw_content.lstrip("@").strip().lower()
+            if not _is_valid_twitch_login(new_content_id):
+                return await interaction.response.send_message(
+                    "Bitte gib einen gültigen Twitch-Kanalnamen ein (4–25 Zeichen, Buchstaben, Zahlen und Unterstriche).",
+                    ephemeral=True,
+                )
+
+        try:
+            updated = await panel.cog.update_subscription(
+                panel.guild.id,
+                panel.platform,
+                int(old_channel_id),
+                str(old_content_id),
+                target.id,
+                new_content_id,
+                role.id if role else None,
+            )
+        except aiomysql.IntegrityError:
+            return await interaction.response.send_message(
+                "Dieses Abonnement mit diesem Zielkanal existiert bereits.",
+                ephemeral=True,
+            )
+
+        if not updated:
+            return await interaction.response.send_message(
+                "Das Abonnement wurde zwischenzeitlich entfernt. Bitte aktualisiere das Menü.",
+                ephemeral=True,
+            )
+
+        panel.selected_subscription = (panel.platform, str(target.id), new_content_id)
+        panel.selected_target_channel_id = target.id
+        panel.selected_ping_role_id = role.id if role else None
+
+        await interaction.response.defer(ephemeral=True)
+        await panel.refresh()
+        await panel.update_message()
+        await interaction.followup.send(
+            f"✅ **Abonnement aktualisiert.**\n"
+            f"Zielkanal: {target.mention}\n"
+            f"Ping-Rolle: {role.mention if role else 'Keine'}",
+            ephemeral=True,
+        )
+
+
+class NotifierChannelSelect(discord.ui.ChannelSelect):
+    def __init__(self, panel: "NotifierPanelView"):
+        self.panel = panel
+        super().__init__(
+            channel_types=[discord.ChannelType.text],
+            placeholder="Discord-Zielkanal auswählen …",
+            min_values=1,
+            max_values=1,
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        if not await _require_manage_guild(interaction):
+            return
+        selected = self.values[0]
+        self.panel.selected_target_channel_id = int(selected.id)
+        await self.panel.refresh()
+        await interaction.response.edit_message(view=self.panel)
+
+
+class NotifierRoleSelect(discord.ui.RoleSelect):
+    def __init__(self, panel: "NotifierPanelView"):
+        self.panel = panel
+        super().__init__(
+            placeholder="Ping-Rolle auswählen (optional) …",
+            min_values=0,
+            max_values=1,
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        if not await _require_manage_guild(interaction):
+            return
+        selected = self.values[0] if self.values else None
+        self.panel.selected_ping_role_id = int(selected.id) if selected else None
+        self.panel.role_selection_touched = True
         await self.panel.refresh()
         await interaction.response.edit_message(view=self.panel)
 
@@ -835,55 +1103,95 @@ class NotifierPlatformToggle(discord.ui.Button):
     def __init__(self, panel: "NotifierPanelView", enabled: bool):
         self.panel = panel
         super().__init__(
-            label="Plattform deaktivieren" if enabled else "Plattform aktivieren",
+            label="Plattform pausieren" if enabled else "Plattform aktivieren",
             style=discord.ButtonStyle.danger if enabled else discord.ButtonStyle.success,
             emoji="⏸️" if enabled else "▶️",
-            row=0,
         )
 
     async def callback(self, interaction: discord.Interaction):
-        cog = interaction.client.get_cog("Notifier")
-        if not isinstance(cog, Notifier):
-            return await interaction.response.send_message("Notifier nicht verfügbar.", ephemeral=True)
-        current = await cog.is_enabled(interaction.guild_id, self.panel.platform)
-        await cog.set_enabled(interaction.guild_id, self.panel.platform, not current)
+        if not await _require_manage_guild(interaction):
+            return
+        current = await self.panel.cog.is_enabled(interaction.guild_id, self.panel.platform)
+        await self.panel.cog.set_enabled(interaction.guild_id, self.panel.platform, not current)
         await self.panel.refresh()
         await interaction.response.edit_message(view=self.panel)
 
 
 class NotifierAddButton(discord.ui.Button):
     def __init__(self, panel: "NotifierPanelView"):
+        super().__init__(label="Abo hinzufügen", style=discord.ButtonStyle.primary, emoji="➕")
         self.panel = panel
-        super().__init__(label="Kanal hinzufügen", style=discord.ButtonStyle.primary, emoji="➕", row=0)
 
     async def callback(self, interaction: discord.Interaction):
+        if not await _require_manage_guild(interaction):
+            return
+        if self.panel.selected_target_channel_id is None:
+            return await interaction.response.send_message(
+                "Wähle zuerst oben einen Discord-Zielkanal aus. Die Ping-Rolle ist optional.",
+                ephemeral=True,
+            )
         await interaction.response.send_modal(NotifierAddModal(self.panel))
+
+
+class NotifierRefreshButton(discord.ui.Button):
+    def __init__(self, panel: "NotifierPanelView"):
+        super().__init__(label="Aktualisieren", style=discord.ButtonStyle.secondary, emoji="🔄")
+        self.panel = panel
+
+    async def callback(self, interaction: discord.Interaction):
+        await self.panel.refresh()
+        await interaction.response.edit_message(view=self.panel)
 
 
 class NotifierSubscriptionSelect(discord.ui.Select):
     def __init__(self, panel: "NotifierPanelView", rows):
         self.panel = panel
         options = []
-        for index, (platform, content_id, channel_id, role_id, last_item, last_sent, enabled) in enumerate(rows[:25]):
-            label = str(content_id)[:100]
-            description = f"Ziel: #{channel_id} • {'Aktiv' if enabled else 'Pausiert'}"
-            options.append(discord.SelectOption(
-                label=label,
-                value=str(index),
-                description=description[:100],
-                emoji="🟢" if enabled else "⏸️",
-            ))
+        for index, row in enumerate(rows[:25]):
+            _, content_id, channel_id, role_id, _, _, enabled = row
+            name = panel.display_names.get(str(content_id), str(content_id))
+            label = name[:100] or str(content_id)[:100]
+            description = f"ID: {content_id} · Ziel: #{channel_id}"
+            if role_id:
+                description += " · Ping-Rolle"
+            options.append(
+                discord.SelectOption(
+                    label=label,
+                    value=str(index),
+                    description=description[:100],
+                    emoji="🟢" if bool(enabled) else "⏸️",
+                )
+            )
         super().__init__(
-            placeholder="Abonnement auswählen …",
+            placeholder="Abonnement auswählen, um es zu bearbeiten …",
             min_values=1,
             max_values=1,
             options=options,
-            row=1,
         )
 
     async def callback(self, interaction: discord.Interaction):
-        self.panel.selected_subscription = self.values[0]
+        index = int(self.values[0])
+        row = self.panel._rows[index]
+        self.panel.selected_subscription = _subscription_key(row)
+        self.panel.selected_target_channel_id = int(row[2])
+        self.panel.selected_ping_role_id = int(row[3]) if row[3] else None
+        self.panel.role_selection_touched = False
+        await self.panel.refresh()
         await interaction.response.edit_message(view=self.panel)
+
+
+class NotifierEditButton(discord.ui.Button):
+    def __init__(self, panel: "NotifierPanelView", disabled: bool):
+        super().__init__(label="Bearbeiten", style=discord.ButtonStyle.primary, emoji="✏️", disabled=disabled)
+        self.panel = panel
+
+    async def callback(self, interaction: discord.Interaction):
+        if not await _require_manage_guild(interaction):
+            return
+        row = self.panel.get_selected_row()
+        if row is None:
+            return await interaction.response.send_message("Bitte zuerst ein Abonnement auswählen.", ephemeral=True)
+        await interaction.response.send_modal(NotifierEditModal(self.panel, row))
 
 
 class NotifierSelectedAction(discord.ui.Button):
@@ -891,136 +1199,292 @@ class NotifierSelectedAction(discord.ui.Button):
         self.panel = panel
         self.action = action
         if action == "toggle":
-            label, emoji, style = "Status umschalten", "🔄", discord.ButtonStyle.secondary
+            selected_row = panel.get_selected_row()
+            is_active = bool(selected_row[6]) if selected_row is not None else False
+            label = "Pausieren" if is_active else "Aktivieren"
+            emoji, style = "🔄", discord.ButtonStyle.secondary
         else:
-            label, emoji, style = "Abo entfernen", "🗑️", discord.ButtonStyle.danger
-        super().__init__(label=label, emoji=emoji, style=style, disabled=disabled, row=2)
+            label, emoji, style = "Entfernen", "🗑️", discord.ButtonStyle.danger
+        super().__init__(label=label, emoji=emoji, style=style, disabled=disabled)
 
     async def callback(self, interaction: discord.Interaction):
-        cog = interaction.client.get_cog("Notifier")
-        if not isinstance(cog, Notifier) or not self.panel.selected_subscription:
+        if not await _require_manage_guild(interaction):
+            return
+        row = self.panel.get_selected_row()
+        if row is None:
             return await interaction.response.send_message("Bitte zuerst ein Abonnement auswählen.", ephemeral=True)
-        try:
-            selected_index = int(self.panel.selected_subscription)
-            selected_row = self.panel._rows[selected_index]
-            _, content_id, channel_id, _, _, _, _ = selected_row
-            channel_id = int(channel_id)
-        except (ValueError, TypeError, IndexError):
-            return await interaction.response.send_message("Die Auswahl ist ungültig. Bitte erneut auswählen.", ephemeral=True)
 
+        _, content_id, channel_id, _, _, _, enabled = row
         if self.action == "delete":
-            await cog.delete_subscription(interaction.guild_id, self.panel.platform, channel_id, content_id)
-            self.panel.selected_subscription = None
-        else:
-            rows = await cog.get_subscriptions(interaction.guild_id, self.panel.platform)
-            current = next((bool(r[6]) for r in rows if int(r[2]) == channel_id and str(r[1]) == content_id), None)
-            if current is None:
-                return await interaction.response.send_message("Abonnement wurde nicht gefunden.", ephemeral=True)
-            await cog.set_subscription_enabled(interaction.guild_id, self.panel.platform, channel_id, content_id, not current)
+            await interaction.response.send_message(
+                f"**{self.panel.display_names.get(str(content_id), str(content_id))}** wirklich entfernen?",
+                view=NotifierDeleteConfirmView(self.panel, row),
+                ephemeral=True,
+            )
+            return
+
+        await self.panel.cog.set_subscription_enabled(
+            self.panel.guild.id,
+            self.panel.platform,
+            int(channel_id),
+            str(content_id),
+            not bool(enabled),
+        )
         await self.panel.refresh()
         await interaction.response.edit_message(view=self.panel)
 
 
+class NotifierDeleteConfirmView(discord.ui.View):
+    def __init__(self, panel: "NotifierPanelView", row):
+        super().__init__(timeout=60)
+        self.panel = panel
+        self.row = row
+
+    @discord.ui.button(label="Ja, entfernen", style=discord.ButtonStyle.danger, emoji="🗑️")
+    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not await _require_manage_guild(interaction):
+            return
+        _, content_id, channel_id, _, _, _, _ = self.row
+        await self.panel.cog.delete_subscription(
+            self.panel.guild.id,
+            self.panel.platform,
+            int(channel_id),
+            str(content_id),
+        )
+        self.panel.selected_subscription = None
+        await self.panel.refresh()
+        await self.panel.update_message()
+        await interaction.response.edit_message(content="✅ Abonnement wurde entfernt.", view=None)
+
+    @discord.ui.button(label="Abbrechen", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.edit_message(content="Entfernen abgebrochen.", view=None)
+
+
+class NotifierOpenPlatformButton(discord.ui.Button):
+    def __init__(self, guild: discord.Guild, platform: str):
+        self.guild = guild
+        self.platform = platform
+        label = "YouTube verwalten" if platform == "youtube" else "Twitch verwalten"
+        emoji = "📺" if platform == "youtube" else "🟣"
+        style = discord.ButtonStyle.primary if platform == "youtube" else discord.ButtonStyle.secondary
+        super().__init__(label=label, emoji=emoji, style=style)
+
+    async def callback(self, interaction: discord.Interaction):
+        cog = interaction.client.get_cog("Notifier")
+        if not isinstance(cog, Notifier):
+            return await interaction.response.send_message("Notifier nicht verfügbar.", ephemeral=True)
+        can_manage = bool(getattr(getattr(interaction.user, "guild_permissions", None), "manage_guild", False))
+        view = await NotifierPanelView(cog, self.guild, self.platform, can_manage=can_manage).initialize()
+        await interaction.response.edit_message(view=view)
+        view.message = await interaction.original_response()
+
+
 class NotifierPanelView(discord.ui.LayoutView):
-    def __init__(self, cog: Notifier, guild: discord.Guild, platform: Optional[str] = None):
+    def __init__(
+        self,
+        cog: Notifier,
+        guild: discord.Guild,
+        platform: Optional[str] = None,
+        can_manage: bool = True,
+    ):
         super().__init__(timeout=600)
         self.cog = cog
         self.guild = guild
         self.platform = platform
         self.platform_label = "YouTube" if platform == "youtube" else "Twitch"
-        self.selected_subscription: Optional[str] = None
+        self.can_manage = can_manage
+        self.selected_subscription: Optional[Tuple[str, str, str]] = None
+        self.selected_target_channel_id: Optional[int] = None
+        self.selected_ping_role_id: Optional[int] = None
+        self.role_selection_touched = False
         self._rows = []
-        self._build_task = None
+        self.display_names: Dict[str, str] = {}
+        self.message: Optional[discord.InteractionMessage] = None
 
     async def initialize(self):
         await self.refresh()
         return self
 
+    def get_selected_row(self):
+        if self.selected_subscription is None:
+            return None
+        return next((row for row in self._rows if _subscription_key(row) == self.selected_subscription), None)
+
+    async def update_message(self):
+        if self.message is not None:
+            try:
+                await self.message.edit(view=self)
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                pass
+
     async def refresh(self):
         self.clear_items()
-        platforms = [self.platform] if self.platform else ["youtube", "twitch"]
-        settings = {p: await self.cog.is_enabled(self.guild.id, p) for p in platforms}
-        rows = await self.cog.get_subscriptions(self.guild.id, self.platform)
-        self._rows = rows
-
-        if self.platform:
-            container = discord.ui.Container(accent_color=(YOUTUBE_COLOR if self.platform == "youtube" else TWITCH_COLOR).value)
-            enabled = settings[self.platform]
-            active = sum(1 for r in rows if bool(r[6]))
-            paused = len(rows) - active
-            container.add_item(discord.ui.TextDisplay(
-                f"# {'📺' if self.platform == 'youtube' else '🟣'} {self.platform_label} Notifier\n"
-                f"{'🟢 Plattform ist aktiviert' if enabled else '🔴 Plattform ist global pausiert'}\n"
-                f"**{len(rows)}** Abonnements · **{active}** aktiv · **{paused}** pausiert"
-            ))
-            container.add_item(discord.ui.Separator())
-            container.add_item(discord.ui.TextDisplay(
-                "Die globale Einstellung pausiert alle Abos dieser Plattform. Individuelle Statuswerte bleiben dabei erhalten."
-            ))
-            container.add_item(discord.ui.ActionRow(NotifierPlatformToggle(self, enabled), NotifierAddButton(self)))
-            container.add_item(discord.ui.Separator())
-            if rows:
-                lines = []
-                for _, content_id, channel_id, role_id, last_item, last_sent, sub_enabled in rows[:20]:
-                    status = "🟢 Aktiv" if sub_enabled else "⏸️ Individuell pausiert"
-                    role = f" • Ping <@&{role_id}>" if role_id else ""
-                    lines.append(f"**{content_id}** → <#{channel_id}>\n{status}{role}")
-                if len(rows) > 20:
-                    lines.append(f"… und {len(rows) - 20} weitere Abos.")
-                container.add_item(discord.ui.TextDisplay("\n\n".join(lines)))
-                container.add_item(discord.ui.ActionRow(NotifierSubscriptionSelect(self, rows)))
-                container.add_item(discord.ui.ActionRow(
-                    NotifierSelectedAction(self, "toggle", self.selected_subscription is None),
-                    NotifierSelectedAction(self, "delete", self.selected_subscription is None),
-                ))
-            else:
-                container.add_item(discord.ui.TextDisplay("Noch keine Abonnements eingerichtet. Über **Kanal hinzufügen** kannst du den ersten Kanal eintragen."))
-            self.add_item(container)
-        else:
+        if self.platform is None:
+            all_rows = await self.cog.get_subscriptions(self.guild.id)
+            youtube_rows = [row for row in all_rows if row[0] == "youtube"]
+            twitch_rows = [row for row in all_rows if row[0] == "twitch"]
+            youtube_enabled, twitch_enabled = await asyncio.gather(
+                self.cog.is_enabled(self.guild.id, "youtube"),
+                self.cog.is_enabled(self.guild.id, "twitch"),
+            )
             container = discord.ui.Container(accent_color=get_current_colour().value)
-            container.add_item(discord.ui.TextDisplay("# 📢 Astra Notifier\nGlobale Plattformsteuerung und Abonnementübersicht"))
+            container.add_item(discord.ui.TextDisplay(
+                "# 📢 Astra Notifier\n"
+                "Verwalte deine YouTube- und Twitch-Benachrichtigungen an einem Ort."
+            ))
             container.add_item(discord.ui.Separator())
-            for platform in ("youtube", "twitch"):
-                enabled = settings[platform]
-                platform_rows = await self.cog.get_subscriptions(self.guild.id, platform)
-                active = sum(1 for r in platform_rows if bool(r[6]))
-                paused = len(platform_rows) - active
-                label = "YouTube" if platform == "youtube" else "Twitch"
-                icon = "📺" if platform == "youtube" else "🟣"
-                state = "🟢 Global aktiviert" if enabled else "🔴 Global pausiert"
+            for platform, label, icon, rows, enabled in (
+                ("youtube", "YouTube", "📺", youtube_rows, youtube_enabled),
+                ("twitch", "Twitch", "🟣", twitch_rows, twitch_enabled),
+            ):
+                active = sum(1 for row in rows if bool(row[6]))
+                paused = len(rows) - active
                 container.add_item(discord.ui.TextDisplay(
-                    f"## {icon} {label}\n{state} · {len(platform_rows)} Abos · {active} individuell aktiv · {paused} pausiert"
+                    f"## {icon} {label}\n"
+                    f"{'🟢 Aktiviert' if enabled else '🔴 Global pausiert'} · "
+                    f"**{len(rows)}** Abos · **{active}** individuell aktiv · **{paused}** pausiert"
                 ))
                 container.add_item(discord.ui.Separator())
             container.add_item(discord.ui.TextDisplay(
-                "Öffne `/benachrichtigung youtube` oder `/benachrichtigung twitch`, um die jeweilige Plattform und ihre einzelnen Abos zu verwalten."
+                "Wähle eine Plattform, um Abos hinzuzufügen, zu bearbeiten oder zu pausieren."
+            ))
+            container.add_item(discord.ui.ActionRow(
+                NotifierOpenPlatformButton(self.guild, "youtube"),
+                NotifierOpenPlatformButton(self.guild, "twitch"),
             ))
             self.add_item(container)
+            return
+
+        rows = await self.cog.get_subscriptions(self.guild.id, self.platform)
+        self._rows = rows
+        enabled = await self.cog.is_enabled(self.guild.id, self.platform)
+        if self.selected_subscription and self.get_selected_row() is None:
+            self.selected_subscription = None
+            self.selected_target_channel_id = None
+            self.selected_ping_role_id = None
+
+        # Kanalnamen dynamisch auflösen (YouTube API / Twitch Login), IDs bleiben sichtbar.
+        async def resolve_one(row):
+            content_id = str(row[1])
+            try:
+                return content_id, await self.cog.resolve_channel_name(self.platform, content_id)
+            except Exception:
+                return content_id, content_id
+
+        resolved = await asyncio.gather(*(resolve_one(row) for row in rows[:25]))
+        self.display_names = {content_id: name for content_id, name in resolved}
+
+        active = sum(1 for row in rows if bool(row[6]))
+        paused = len(rows) - active
+        accent = YOUTUBE_COLOR if self.platform == "youtube" else TWITCH_COLOR
+        icon = "📺" if self.platform == "youtube" else "🟣"
+        container = discord.ui.Container(accent_color=accent.value)
+        container.add_item(discord.ui.TextDisplay(
+            f"# {icon} {self.platform_label} Notifier\n"
+            f"{'🟢 Plattform aktiviert' if enabled else '🔴 Plattform global pausiert'}\n"
+            f"**{len(rows)}** Abonnements · **{active}** individuell aktiv · **{paused}** pausiert"
+        ))
+        container.add_item(discord.ui.Separator())
+        container.add_item(discord.ui.TextDisplay(
+            "Die Plattform-Einstellung pausiert alle Abos. Einzelne Abos können unabhängig davon "
+            "aktiviert oder pausiert werden."
+        ))
+
+        # Read-only users can inspect subscriptions; only Manage Server users get controls.
+        if self.can_manage:
+            container.add_item(discord.ui.ActionRow(
+                NotifierPlatformToggle(self, enabled),
+                NotifierAddButton(self),
+                NotifierRefreshButton(self),
+            ))
+            current_channel = f"<#{self.selected_target_channel_id}>" if self.selected_target_channel_id else "Noch nicht ausgewählt"
+            current_role = f"<@&{self.selected_ping_role_id}>" if self.selected_ping_role_id else "Keine Ping-Rolle"
+            container.add_item(discord.ui.TextDisplay(
+                f"### Neues Abo / Bearbeitungsziel\n"
+                f"**Zielkanal:** {current_channel}\n"
+                f"**Ping-Rolle:** {current_role}\n"
+                "Wähle Kanal und optional Rolle hier aus. Danach kannst du ein Abo hinzufügen oder ein ausgewähltes Abo bearbeiten."
+            ))
+            container.add_item(discord.ui.ActionRow(NotifierChannelSelect(self)))
+            container.add_item(discord.ui.ActionRow(NotifierRoleSelect(self)))
+        else:
+            container.add_item(discord.ui.ActionRow(NotifierRefreshButton(self)))
+            container.add_item(discord.ui.TextDisplay(
+                "Du kannst die Abos ansehen. Zum Bearbeiten benötigst du die Berechtigung **Server verwalten**."
+            ))
+
+        if rows:
+            lines = []
+            for row in rows[:15]:
+                _, content_id, channel_id, role_id, _, last_sent, sub_enabled = row
+                name = self.display_names.get(str(content_id), str(content_id))
+                state = "🟢 Aktiv" if bool(sub_enabled) else "⏸️ Pausiert"
+                role_text = f" · Ping <@&{role_id}>" if role_id else ""
+                last_text = f" · Zuletzt gesendet: {last_sent:%d.%m.%Y %H:%M}" if isinstance(last_sent, datetime) else ""
+                lines.append(
+                    f"**{name[:90]}**\n"
+                    f"`{content_id}` · <#{channel_id}>\n"
+                    f"{state}{role_text}{last_text}"
+                )
+            if len(rows) > 15:
+                lines.append(f"… und **{len(rows) - 15}** weitere Abos. Nutze die Auswahl unten für alle verfügbaren Einträge.")
+            container.add_item(discord.ui.Separator())
+            container.add_item(discord.ui.TextDisplay("### Deine Abonnements\n" + "\n\n".join(lines)))
+            if self.can_manage:
+                if len(rows) > 25:
+                    container.add_item(discord.ui.TextDisplay(
+                        "Discord erlaubt maximal 25 Einträge pro Auswahlmenü. Die ersten 25 Abos sind auswählbar."
+                    ))
+                container.add_item(discord.ui.ActionRow(NotifierSubscriptionSelect(self, rows)))
+                selected = self.get_selected_row()
+                disabled = selected is None
+                container.add_item(discord.ui.ActionRow(
+                    NotifierEditButton(self, disabled),
+                    NotifierSelectedAction(self, "toggle", disabled),
+                    NotifierSelectedAction(self, "delete", disabled),
+                ))
+        else:
+            container.add_item(discord.ui.Separator())
+            container.add_item(discord.ui.TextDisplay(
+                "Noch keine Abonnements eingerichtet.\n"
+                "Wähle oben den Discord-Zielkanal und optional eine Ping-Rolle aus und klicke anschließend auf **Abo hinzufügen**."
+            ))
+
+        self.add_item(container)
 
 
 @app_commands.guild_only()
 class Benachrichtigung(app_commands.Group):
     def __init__(self, bot: commands.Bot):
-        super().__init__(name="benachrichtigung", description="Benachrichtigungen für YouTube & Twitch")
+        super().__init__(
+            name="benachrichtigung",
+            description="YouTube- und Twitch-Benachrichtigungen verwalten",
+        )
         self.bot = bot
 
     async def _open_panel(self, interaction: discord.Interaction, platform: Optional[str]):
         cog = interaction.client.get_cog("Notifier")
         if not isinstance(cog, Notifier) or interaction.guild is None:
-            return await interaction.response.send_message("❌ Der Notifier ist gerade nicht verfügbar.", ephemeral=True)
-        view = await NotifierPanelView(cog, interaction.guild, platform).initialize()
+            return await interaction.response.send_message(
+                "Der Notifier ist gerade nicht verfügbar.",
+                ephemeral=True,
+            )
+        can_manage = bool(getattr(getattr(interaction.user, "guild_permissions", None), "manage_guild", False))
+        view = await NotifierPanelView(cog, interaction.guild, platform, can_manage=can_manage).initialize()
         await interaction.response.send_message(view=view, ephemeral=True)
+        view.message = await interaction.original_response()
 
-    @app_commands.command(name="info", description="Zeigt den Status aller Notifier-Abonnements")
+    @app_commands.command(name="info", description="Zeigt die Übersicht aller Notifier-Abos")
     async def info(self, interaction: discord.Interaction):
         await self._open_panel(interaction, None)
 
-    @app_commands.command(name="youtube", description="YouTube-Notifier konfigurieren")
+    @app_commands.command(name="youtube", description="YouTube-Notifier verwalten")
     @app_commands.checks.has_permissions(manage_guild=True)
     async def youtube(self, interaction: discord.Interaction):
         await self._open_panel(interaction, "youtube")
 
-    @app_commands.command(name="twitch", description="Twitch-Notifier konfigurieren")
+    @app_commands.command(name="twitch", description="Twitch-Notifier verwalten")
     @app_commands.checks.has_permissions(manage_guild=True)
     async def twitch(self, interaction: discord.Interaction):
         await self._open_panel(interaction, "twitch")
@@ -1031,4 +1495,4 @@ async def setup(bot: commands.Bot):
     try:
         bot.tree.add_command(Benachrichtigung(bot))
     except Exception:
-        pass
+        logging.exception("[Notifier] Slash-Command-Gruppe konnte nicht registriert werden.")
