@@ -67,7 +67,6 @@ from api.message_services import (
     delete_leave_config as svc_delete_leave,
 )
 
-
 # =============================
 #   Guild-Mitgliedschaft (intern)
 # =============================
@@ -403,7 +402,8 @@ def _validate_guild_payload(guild: dict) -> bool:
         return False
     if not isinstance(roles, list) or not all(_validate_role_payload(r) for r in roles):
         return False
-    if channels is not None and (not isinstance(channels, list) or not all(_validate_channel_payload(c) for c in channels)):
+    if channels is not None and (
+            not isinstance(channels, list) or not all(_validate_channel_payload(c) for c in channels)):
         return False
 
     member_count = guild.get("member_count")
@@ -446,7 +446,7 @@ def status():
     return jsonify(status_data), 200
 
 
-@api_bp.route("/health", methods=["GET"]) 
+@api_bp.route("/health", methods=["GET"])
 def health():
     """Öffentlicher API-Healthcheck (nur Prozess-Erreichbarkeit)."""
     return jsonify(success=True, api="online"), 200
@@ -469,6 +469,7 @@ def health_ready():
     key_present = bool(get_expected_api_key())
     # Minimaler, unkritischer Output ohne Geheimnisse
     return jsonify(success=True, ready=key_present), 200
+
 
 @api_bp.route("/diagnostics/guild-state", methods=["GET"])
 @require_service_auth
@@ -504,8 +505,8 @@ def diagnostics_guild_state():
         "snapshot_age_seconds": snapshot_age,
         "max_snapshot_age_seconds": max_age,
         "ready": (
-            full_sync_ts is not None
-            and (time.time() - full_sync_ts) <= max_age
+                full_sync_ts is not None
+                and (time.time() - full_sync_ts) <= max_age
         ),
     }), 200
 
@@ -577,6 +578,7 @@ def get_guild_membership():
         age_seconds=meta.get("age"),
         max_age_seconds=meta.get("max_age"),
     ), 200
+
 
 @api_bp.route("/heartbeat", methods=["POST"])
 @require_service_auth
@@ -718,11 +720,11 @@ def _get_server_data_state() -> tuple[bool, str | None]:
 def get_dashboard_stats():
     stats, last_successful_sync, full_sync_ts, stats_update_ts = guild_state_store.stats_snapshot()
     stale_after = float(current_app.config.get("GUILD_SNAPSHOT_STALE_AFTER_SECONDS", 120))
-    
+
     # Statistiken sind stale, wenn weder ein Full-Snapshot noch ein Stats-Update innerhalb des Zeitfensters erfolgte
     last_any_update = max(filter(None, [full_sync_ts, stats_update_ts]), default=0)
     is_stale = last_any_update == 0 or (time.time() - last_any_update) > stale_after
-    
+
     return jsonify(
         success=True,
         stats=stats,
@@ -899,7 +901,8 @@ async def _fetch_guild_stats_30d_async(pool, guild_id: int) -> dict:
                 """
                 SELECT date, messages, voice_minutes
                 FROM analytics_daily_guild
-                WHERE guild_id=%s AND date >= CURDATE() - INTERVAL 30 DAY
+                WHERE guild_id = %s
+                  AND date >= CURDATE() - INTERVAL 30 DAY
                 ORDER BY date ASC
                 """,
                 (guild_id,),
@@ -1227,7 +1230,8 @@ async def _fetch_command_usage_7d_global_async(pool, start_utc: datetime, end_ut
         """
         SELECT DATE(used_at) AS d, COUNT(*) AS c
         FROM command_usage
-        WHERE used_at >= %s AND used_at < %s
+        WHERE used_at >= %s
+          AND used_at < %s
         GROUP BY d
         ORDER BY d ASC
         """
@@ -1473,7 +1477,7 @@ def lookup_members(guild_id: int):
         }
         # _ipc_request ist in api/routes.py definiert und nutzt aiohttp-POST
         status, resp = _ipc_request("/ipc/resources/members/lookup", payload)
-        
+
         if status == 200 and resp.get("success"):
             return jsonify(success=True, members=resp.get("members", {})), 200
         elif status == 404:
@@ -1482,13 +1486,13 @@ def lookup_members(guild_id: int):
             return jsonify(success=False, error="Bot service currently unavailable"), 503
         else:
             return jsonify(success=False, error=resp.get("code") or "IPC request failed"), status or 500
-            
+
     except Exception:
         logger.exception("Failed to lookup members via IPC for guild %s", guild_id)
         return jsonify(success=False, error="Failed to lookup members"), 500
 
 
-@api_bp.route("/discord/users/<int:user_id>/profile", methods=["GET"]) 
+@api_bp.route("/discord/users/<int:user_id>/profile", methods=["GET"])
 @require_service_auth
 def get_discord_user_profile(user_id: int):
     """Gibt Basis-Profilinformationen zu einer Discord-User-ID zurück.
@@ -1727,10 +1731,11 @@ def get_modlog(guild_id: int):
     except Exception:
         return jsonify(success=False, error="Failed to load modlog config"), 500
 
-    return jsonify(success=True, channelId=(str(cfg.get("channel_id")) if cfg.get("channel_id") else None), status=int(cfg.get("status", 1))), 200
+    return jsonify(success=True, channelId=(str(cfg.get("channel_id")) if cfg.get("channel_id") else None),
+                   status=int(cfg.get("status", 1))), 200
 
 
-@api_bp.route("/moderation/modlog/<int:guild_id>", methods=["PUT"]) 
+@api_bp.route("/moderation/modlog/<int:guild_id>", methods=["PUT"])
 @require_service_auth
 @rate_limit(scope="modlog_put", limit=30, per_seconds=60)
 def put_modlog(guild_id: int):
@@ -2160,22 +2165,28 @@ def put_autorole(guild_id: int):
         ok, code = _validate_role(join_role_id)
         if not ok:
             if code == "role_not_found":
-                return jsonify(success=False, code="role_not_found", error="Rolle existiert nicht auf diesem Server."), 400
+                return jsonify(success=False, code="role_not_found",
+                               error="Rolle existiert nicht auf diesem Server."), 400
             if code == "role_not_manageable":
-                return jsonify(success=False, code="invalid_role", error="Die ausgewählte Rolle kann nicht verwaltet werden."), 400
+                return jsonify(success=False, code="invalid_role",
+                               error="Die ausgewählte Rolle kann nicht verwaltet werden."), 400
             if code in {"forbidden", "role_above_user"}:
-                return jsonify(success=False, code="forbidden", error="Unzureichende Berechtigungen für diese Rolle."), 403
+                return jsonify(success=False, code="forbidden",
+                               error="Unzureichende Berechtigungen für diese Rolle."), 403
             return jsonify(success=False, code="invalid_role", error="Ungültige Rolle."), 400
 
     if bot_enabled is True and bot_role_id is not None:
         ok, code = _validate_role(bot_role_id)
         if not ok:
             if code == "role_not_found":
-                return jsonify(success=False, code="role_not_found", error="Rolle existiert nicht auf diesem Server."), 400
+                return jsonify(success=False, code="role_not_found",
+                               error="Rolle existiert nicht auf diesem Server."), 400
             if code == "role_not_manageable":
-                return jsonify(success=False, code="invalid_role", error="Die ausgewählte Rolle kann nicht verwaltet werden."), 400
+                return jsonify(success=False, code="invalid_role",
+                               error="Die ausgewählte Rolle kann nicht verwaltet werden."), 400
             if code in {"forbidden", "role_above_user"}:
-                return jsonify(success=False, code="forbidden", error="Unzureichende Berechtigungen für diese Rolle."), 403
+                return jsonify(success=False, code="forbidden",
+                               error="Unzureichende Berechtigungen für diese Rolle."), 403
             return jsonify(success=False, code="invalid_role", error="Ungültige Rolle."), 400
 
     pool = api_db.get_pool()
@@ -2511,11 +2522,13 @@ def create_reactionrole(guild_id: int):
         "style": style,
         "embed_title": embed_title,
         "embed_description": embed_description,
-        "embed_color": (f"{int(embed_color_raw):06x}" if isinstance(embed_color_raw, int) else (str(embed_color_raw).lower().lstrip('#') if embed_color_raw else None)),
+        "embed_color": (f"{int(embed_color_raw):06x}" if isinstance(embed_color_raw, int) else (
+            str(embed_color_raw).lower().lstrip('#') if embed_color_raw else None)),
         "embed_image": _img_url,
         "embed_thumbnail": _thumb_url,
         "entries": [
-            {"role_id": str(it["role_id"] if isinstance(it["role_id"], int) else it["role_id"]), "label": it["label"], "emoji": it["emoji"]}
+            {"role_id": str(it["role_id"] if isinstance(it["role_id"], int) else it["role_id"]), "label": it["label"],
+             "emoji": it["emoji"]}
             for it in role_payload
         ],
     }
@@ -2546,13 +2559,15 @@ def create_reactionrole(guild_id: int):
                         embed_kw = {}
                         if color_val is not None:
                             embed_kw["color"] = color_val
-                        embed = discord.Embed(title=embed_title, description=embed_description or discord.Embed.Empty, **embed_kw)
+                        embed = discord.Embed(title=embed_title, description=embed_description or discord.Embed.Empty,
+                                              **embed_kw)
                         # Fallback verwendet dieselbe Sanitization
                         if _thumb_url:
                             try:
                                 embed.set_thumbnail(url=_thumb_url)
                             except Exception:
-                                logger.debug("RR create fallback: failed to set thumbnail after validation: %r", _thumb_url)
+                                logger.debug("RR create fallback: failed to set thumbnail after validation: %r",
+                                             _thumb_url)
                         if _img_url:
                             try:
                                 embed.set_image(url=_img_url)
@@ -2564,13 +2579,15 @@ def create_reactionrole(guild_id: int):
                         if ch is None:
                             raise RuntimeError("Channel not found")
 
-                        view = await rr_cog.setup_persistent_view(role_payload, style) if asyncio.iscoroutinefunction(rr_cog.setup_persistent_view) else rr_cog.setup_persistent_view(role_payload, style)
+                        view = await rr_cog.setup_persistent_view(role_payload, style) if asyncio.iscoroutinefunction(
+                            rr_cog.setup_persistent_view) else rr_cog.setup_persistent_view(role_payload, style)
                         msg = await ch.send(embed=embed, view=view)
                         try:
                             bot_fb.add_view(view, message_id=msg.id)
                         except Exception:
                             pass
                         return msg.id
+
                     return _run()
 
                 message_id = submit_bot_task(_publish_coro(), timeout=15.0)
@@ -2606,7 +2623,8 @@ def create_reactionrole(guild_id: int):
                 embed_title,
                 embed_description,
                 role_payload,
-                embed_color=(f"{int(embed_color_raw):06x}" if isinstance(embed_color_raw, int) else (str(embed_color_raw).lower().lstrip('#') if embed_color_raw else None)),
+                embed_color=(f"{int(embed_color_raw):06x}" if isinstance(embed_color_raw, int) else (
+                    str(embed_color_raw).lower().lstrip('#') if embed_color_raw else None)),
                 embed_image=embed_image,
                 embed_thumbnail=embed_thumbnail,
             ),
@@ -2674,7 +2692,8 @@ def update_reactionrole_meta(guild_id: int, message_id: int):
                 message_id,
                 embed_title=update_data.get("embed_title"),
                 embed_description=update_data.get("embed_description"),
-                embed_color=(str(update_data.get("embed_color")).lower().lstrip('#') if update_data.get("embed_color") is not None else None),
+                embed_color=(str(update_data.get("embed_color")).lower().lstrip('#') if update_data.get(
+                    "embed_color") is not None else None),
                 embed_image=update_data.get("embed_image"),
                 embed_thumbnail=update_data.get("embed_thumbnail"),
                 style=update_data.get("style"),
@@ -2706,7 +2725,9 @@ def update_reactionrole_meta(guild_id: int, message_id: int):
             color_val = int(color_raw)
     except Exception:
         color_val = None
-    embed = discord.Embed(title=title, description=description or discord.Embed.Empty, color=color_val) if color_val is not None else discord.Embed(title=title, description=description or discord.Embed.Empty)
+    embed = discord.Embed(title=title, description=description or discord.Embed.Empty,
+                          color=color_val) if color_val is not None else discord.Embed(title=title,
+                                                                                       description=description or discord.Embed.Empty)
     thumb = update_data.get("embed_thumbnail", detail.get("embed_thumbnail"))
     img = update_data.get("embed_image", detail.get("embed_image"))
     if thumb:
@@ -2737,13 +2758,15 @@ def update_reactionrole_meta(guild_id: int, message_id: int):
                     {"role_id": int(e.get("role_id")), "label": e.get("label"), "emoji": e.get("emoji")}
                     for e in (detail.get("entries") or [])
                 ]
-                view_obj = await rr_cog.setup_persistent_view(role_payload, new_style) if asyncio.iscoroutinefunction(rr_cog.setup_persistent_view) else rr_cog.setup_persistent_view(role_payload, new_style)
+                view_obj = await rr_cog.setup_persistent_view(role_payload, new_style) if asyncio.iscoroutinefunction(
+                    rr_cog.setup_persistent_view) else rr_cog.setup_persistent_view(role_payload, new_style)
                 try:
                     bot.add_view(view_obj, message_id=msg.id)
                 except Exception:
                     pass
             await msg.edit(embed=embed, view=view_obj)
             return True
+
         return _run()
 
     try:
@@ -2816,9 +2839,11 @@ def update_reactionrole_entries(guild_id: int, message_id: int):
         if getattr(b_guild, "me", None) and getattr(b_guild.me, "top_role", None):
             try:
                 if role >= b_guild.me.top_role:
-                    return jsonify(success=False, code="invalid_role", error="Die ausgewählte Rolle kann nicht verwaltet werden."), 400
+                    return jsonify(success=False, code="invalid_role",
+                                   error="Die ausgewählte Rolle kann nicht verwaltet werden."), 400
             except Exception:
-                return jsonify(success=False, code="invalid_role", error="Die ausgewählte Rolle kann nicht verwaltet werden."), 400
+                return jsonify(success=False, code="invalid_role",
+                               error="Die ausgewählte Rolle kann nicht verwaltet werden."), 400
         role_payload.append({"role_id": int(rid), "label": label, "emoji": emoji})
 
     # DB ersetzen
@@ -2851,13 +2876,16 @@ def update_reactionrole_entries(guild_id: int, message_id: int):
             rr_cog = bot.get_cog("ReactionRole")
             if rr_cog is None:
                 raise RuntimeError("ReactionRole cog not available")
-            view_obj = await rr_cog.setup_persistent_view(role_payload, detail.get("style")) if asyncio.iscoroutinefunction(rr_cog.setup_persistent_view) else rr_cog.setup_persistent_view(role_payload, detail.get("style"))
+            view_obj = await rr_cog.setup_persistent_view(role_payload,
+                                                          detail.get("style")) if asyncio.iscoroutinefunction(
+                rr_cog.setup_persistent_view) else rr_cog.setup_persistent_view(role_payload, detail.get("style"))
             try:
                 bot.add_view(view_obj, message_id=msg.id)
             except Exception:
                 pass
             await msg.edit(view=view_obj)
             return True
+
         return _run()
 
     try:
@@ -2912,7 +2940,10 @@ def refresh_reactionrole(guild_id: int, message_id: int):
                     color_val = int(color_raw)
             except Exception:
                 color_val = None
-            embed = discord.Embed(title=detail.get("embed_title"), description=detail.get("embed_description") or discord.Embed.Empty, color=color_val) if color_val is not None else discord.Embed(title=detail.get("embed_title"), description=detail.get("embed_description") or discord.Embed.Empty)
+            embed = discord.Embed(title=detail.get("embed_title"),
+                                  description=detail.get("embed_description") or discord.Embed.Empty,
+                                  color=color_val) if color_val is not None else discord.Embed(
+                title=detail.get("embed_title"), description=detail.get("embed_description") or discord.Embed.Empty)
             if detail.get("embed_thumbnail"):
                 try:
                     embed.set_thumbnail(url=str(detail.get("embed_thumbnail")))
@@ -2931,13 +2962,16 @@ def refresh_reactionrole(guild_id: int, message_id: int):
                 {"role_id": int(e.get("role_id")), "label": e.get("label"), "emoji": e.get("emoji")}
                 for e in (detail.get("entries") or [])
             ]
-            view_obj = await rr_cog.setup_persistent_view(role_payload, detail.get("style")) if asyncio.iscoroutinefunction(rr_cog.setup_persistent_view) else rr_cog.setup_persistent_view(role_payload, detail.get("style"))
+            view_obj = await rr_cog.setup_persistent_view(role_payload,
+                                                          detail.get("style")) if asyncio.iscoroutinefunction(
+                rr_cog.setup_persistent_view) else rr_cog.setup_persistent_view(role_payload, detail.get("style"))
             try:
                 bot.add_view(view_obj, message_id=msg.id)
             except Exception:
                 pass
             await msg.edit(embed=embed, view=view_obj)
             return True
+
         return _run()
 
     try:
@@ -2991,7 +3025,11 @@ def republish_reactionrole(guild_id: int, message_id: int):
             color_val = int(color_raw)
     except Exception:
         color_val = None
-    embed = discord.Embed(title=detail.get("embed_title"), description=detail.get("embed_description") or discord.Embed.Empty, color=color_val) if color_val is not None else discord.Embed(title=detail.get("embed_title"), description=detail.get("embed_description") or discord.Embed.Empty)
+    embed = discord.Embed(title=detail.get("embed_title"),
+                          description=detail.get("embed_description") or discord.Embed.Empty,
+                          color=color_val) if color_val is not None else discord.Embed(title=detail.get("embed_title"),
+                                                                                       description=detail.get(
+                                                                                           "embed_description") or discord.Embed.Empty)
     if detail.get("embed_thumbnail"):
         try:
             embed.set_thumbnail(url=str(detail.get("embed_thumbnail")))
@@ -3012,13 +3050,16 @@ def republish_reactionrole(guild_id: int, message_id: int):
             rr_cog = bot.get_cog("ReactionRole")
             if rr_cog is None:
                 raise RuntimeError("ReactionRole cog not available")
-            view_obj = await rr_cog.setup_persistent_view(role_payload, detail.get("style")) if asyncio.iscoroutinefunction(rr_cog.setup_persistent_view) else rr_cog.setup_persistent_view(role_payload, detail.get("style"))
+            view_obj = await rr_cog.setup_persistent_view(role_payload,
+                                                          detail.get("style")) if asyncio.iscoroutinefunction(
+                rr_cog.setup_persistent_view) else rr_cog.setup_persistent_view(role_payload, detail.get("style"))
             msg = await ch.send(embed=embed, view=view_obj)
             try:
                 bot.add_view(view_obj, message_id=msg.id)
             except Exception:
                 pass
             return msg.id
+
         return _run()
 
     try:
@@ -3031,6 +3072,7 @@ def republish_reactionrole(guild_id: int, message_id: int):
 
     # Alte Nachricht best effort löschen
     old_channel = bot.get_channel(int(detail.get("channel_id")))
+
     def _delete_old():
         async def _run():
             try:
@@ -3039,7 +3081,9 @@ def republish_reactionrole(guild_id: int, message_id: int):
                     await m.delete()
             except Exception:
                 pass
+
         return _run()
+
     try:
         submit_bot_task(_delete_old(), timeout=6.0)
     except Exception:
@@ -3047,7 +3091,8 @@ def republish_reactionrole(guild_id: int, message_id: int):
 
     # DB aktualisieren
     try:
-        api_db.run_coro(svc_rr_update_msg_ch(pool, guild_id, int(message_id), int(new_msg_id), int(new_channel_id)), timeout=6.0)
+        api_db.run_coro(svc_rr_update_msg_ch(pool, guild_id, int(message_id), int(new_msg_id), int(new_channel_id)),
+                        timeout=6.0)
     except Exception:
         logger.exception("Failed to update rr DB after republish")
         return jsonify(success=False, error="Failed to finalize republish"), 500
@@ -3121,7 +3166,9 @@ def delete_reactionrole(guild_id: int, message_id: int):
                         await m.delete()
                     except Exception:
                         pass
+
                 return _run()
+
             try:
                 submit_bot_task(_delete_msg(), timeout=6.0)
             except Exception:
@@ -3223,7 +3270,7 @@ def get_ticket_config(guild_id: int):
     return jsonify(success=True, config=cfg), 200
 
 
-@api_bp.route("/tickets/config/<int:guild_id>", methods=["PUT"]) 
+@api_bp.route("/tickets/config/<int:guild_id>", methods=["PUT"])
 @require_service_auth
 @rate_limit(scope="tickets_config_put", limit=30, per_seconds=60)
 def put_ticket_config(guild_id: int):
@@ -3335,7 +3382,7 @@ async def _fetch_ticket_panels_async(pool, guild_id: int):
                     ]
 
 
-@api_bp.route("/tickets/panels/<int:guild_id>", methods=["GET"]) 
+@api_bp.route("/tickets/panels/<int:guild_id>", methods=["GET"])
 @require_service_auth
 def get_ticket_panels(guild_id: int):
     if not is_bot_ready():
@@ -3854,20 +3901,25 @@ def put_ticket_panel_config(guild_id: int, channel_id: int):
                 async with pool.acquire() as conn:
                     async with conn.cursor() as cur:
                         await cur.execute(q2, tuple(vals))
+
             api_db.run_coro(_update_new_row(api_db.get_pool(), guild_id, new_channel_id_int, new_updates), timeout=5.0)
 
         # Alte Panel-Zeile entfernen
         async def _delete_old_row(pool, guild_id: int, channel_id_old: int):
             async with pool.acquire() as conn:
                 async with conn.cursor() as cur:
-                    await cur.execute("DELETE FROM ticketsystem WHERE guildID=%s AND channelID=%s", (guild_id, channel_id_old))
+                    await cur.execute("DELETE FROM ticketsystem WHERE guildID=%s AND channelID=%s",
+                                      (guild_id, channel_id_old))
+
         api_db.run_coro(_delete_old_row(api_db.get_pool(), guild_id, channel_id), timeout=5.0)
     except Exception:
         logger.exception("Failed to persist panel move updates")
         # Hinweis: Neue Nachricht existiert bereits – alter Zustand bleibt; als Teilfehler melden
-        return jsonify(success=True, status="moved_db_update_failed", channel_id=data.get("channel_id"), message_id=data.get("message_id")), 200
+        return jsonify(success=True, status="moved_db_update_failed", channel_id=data.get("channel_id"),
+                       message_id=data.get("message_id")), 200
 
-    return jsonify(success=True, status=data.get("status", "moved"), channel_id=data.get("channel_id"), message_id=data.get("message_id")), 200
+    return jsonify(success=True, status=data.get("status", "moved"), channel_id=data.get("channel_id"),
+                   message_id=data.get("message_id")), 200
 
 
 @api_bp.route("/tickets/panels/<int:guild_id>/<string:panel_key>", methods=["DELETE"])
@@ -3902,20 +3954,19 @@ def delete_ticket_panel_by_key(guild_id: int, panel_key: str):
             "guild_id": str(guild_id),
             "panel_key": panel_key,
         },
-        timeout=30.0, # Kann länger dauern, da viele Channels/Nachrichten gelöscht werden
+        timeout=30.0,  # Kann länger dauern, da viele Channels/Nachrichten gelöscht werden
     )
-    
+
     if sc == 200 and (data or {}).get("success"):
         return jsonify(success=True, **data), 200
-    
+
     if sc == 404:
         return _api_error(404, "panel_not_found", "Panel not found")
-    
+
     if sc == 502 or (data or {}).get("code") == "ipc_unavailable":
         return _api_error(503, "service_unavailable", "Bot IPC not reachable")
 
     return _api_error(sc if sc != 200 else 500, (data or {}).get("code", "delete_failed"), None)
-
 
 
 @api_bp.route(
@@ -3954,7 +4005,9 @@ def delete_ticket_panel_by_message(guild_id: int, channel_id: int, message_id: i
                     """
                     SELECT panel_key
                     FROM ticketsystem
-                    WHERE guildID=%s AND channelID=%s AND panelMsgID=%s
+                    WHERE guildID = %s
+                      AND channelID = %s
+                      AND panelMsgID = %s
                     LIMIT 1
                     """,
                     (guild_id, channel_id, message_id),
@@ -4031,7 +4084,7 @@ async def _fetch_open_tickets_async(pool, guild_id: int):
             return data
 
 
-@api_bp.route("/tickets/status/<int:guild_id>", methods=["GET"]) 
+@api_bp.route("/tickets/status/<int:guild_id>", methods=["GET"])
 @require_service_auth
 def get_ticket_status(guild_id: int):
     if not is_bot_ready():
@@ -4067,12 +4120,14 @@ def get_ticket_status(guild_id: int):
 async def _get_ticketlog_config_async(pool, guild_id: int) -> dict:
     async with pool.acquire() as conn:
         async with conn.cursor() as cur:
-            await cur.execute("SELECT channelID, COALESCE(status, 1) FROM ticketlog WHERE guildID=%s AND panel_key IS NULL",
-                              (guild_id,))
+            await cur.execute(
+                "SELECT channelID, COALESCE(status, 1) FROM ticketlog WHERE guildID=%s AND panel_key IS NULL",
+                (guild_id,))
             row = await cur.fetchone()
             if not row:
                 return {"channel_id": None, "status": 1}
-            return {"channel_id": (int(row[0]) if row[0] is not None else None), "status": int(row[1]) if row[1] is not None else 1}
+            return {"channel_id": (int(row[0]) if row[0] is not None else None),
+                    "status": int(row[1]) if row[1] is not None else 1}
 
 
 async def _set_ticketlog_config_async(pool, guild_id: int, channel_id: int | None, status: int | None = None):
@@ -4084,16 +4139,20 @@ async def _set_ticketlog_config_async(pool, guild_id: int, channel_id: int | Non
                 # Da kein Unique Key/Index existiert, nutzen wir DELETE + INSERT für panel_key IS NULL
                 await cur.execute("DELETE FROM ticketlog WHERE guildID=%s AND panel_key IS NULL", (guild_id,))
                 if channel_id is not None:
-                    await cur.execute("INSERT INTO ticketlog (guildID, channelID, status, panel_key) VALUES (%s, %s, %s, NULL)", (guild_id, channel_id, st))
+                    await cur.execute(
+                        "INSERT INTO ticketlog (guildID, channelID, status, panel_key) VALUES (%s, %s, %s, NULL)",
+                        (guild_id, channel_id, st))
                 else:
-                    await cur.execute("INSERT INTO ticketlog (guildID, channelID, status, panel_key) VALUES (%s, NULL, %s, NULL)", (guild_id, st))
+                    await cur.execute(
+                        "INSERT INTO ticketlog (guildID, channelID, status, panel_key) VALUES (%s, NULL, %s, NULL)",
+                        (guild_id, st))
             await conn.commit()
         except Exception:
             await conn.rollback()
             raise
 
 
-@api_bp.route("/tickets/log/<int:guild_id>", methods=["GET"]) 
+@api_bp.route("/tickets/log/<int:guild_id>", methods=["GET"])
 @require_service_auth
 def get_ticketlog(guild_id: int):
     if not is_bot_ready():
@@ -4123,10 +4182,11 @@ def get_ticketlog(guild_id: int):
         logger.exception("Failed to load ticketlog")
         return _api_error(500, "load_failed", "Failed to load ticket log")
 
-    return jsonify(success=True, channelId=(str(cfg.get("channel_id")) if cfg.get("channel_id") else None), status=int(cfg.get("status", 1))), 200
+    return jsonify(success=True, channelId=(str(cfg.get("channel_id")) if cfg.get("channel_id") else None),
+                   status=int(cfg.get("status", 1))), 200
 
 
-@api_bp.route("/tickets/log/<int:guild_id>", methods=["PUT"]) 
+@api_bp.route("/tickets/log/<int:guild_id>", methods=["PUT"])
 @require_service_auth
 @rate_limit(scope="tickets_log_put", limit=15, per_seconds=60)
 def put_ticketlog(guild_id: int):
@@ -4185,7 +4245,7 @@ def put_ticketlog(guild_id: int):
     return jsonify(success=True), 200
 
 
-@api_bp.route("/tickets/log/<int:guild_id>", methods=["DELETE"]) 
+@api_bp.route("/tickets/log/<int:guild_id>", methods=["DELETE"])
 @require_service_auth
 @rate_limit(scope="tickets_log_delete", limit=10, per_seconds=60)
 def delete_ticketlog(guild_id: int):
@@ -4219,7 +4279,7 @@ def delete_ticketlog(guild_id: int):
     return jsonify(success=True), 200
 
 
-@api_bp.route("/moderation/modlog/<int:guild_id>", methods=["DELETE"]) 
+@api_bp.route("/moderation/modlog/<int:guild_id>", methods=["DELETE"])
 @require_service_auth
 @rate_limit(scope="modlog_delete", limit=15, per_seconds=60)
 def delete_modlog(guild_id: int):
@@ -4266,7 +4326,7 @@ async def _apply_guild_nickname_async(guild_id: int, nickname: str | None) -> di
         timeout=6.0,
     )
     if status == 200 and isinstance(data, dict):
-            # Erwartete Form: {success, applied, error}
+        # Erwartete Form: {success, applied, error}
         return {"applied": bool(data.get("applied")), "error": data.get("error")}
     # Fehlerfälle in generisches Schema gießen
     err = data.get("code") if isinstance(data, dict) else "ipc_error"
@@ -4297,7 +4357,8 @@ async def _apply_guild_avatar_async(guild_id: int, avatar_bytes: bytes | None) -
         img_len = 0
     logger.info(
         "IPC avatar send: keys=%s guild_id_type=%s action=%s image_b64_len=%s mime=%s",
-        [k for k in payload.keys() if k != "image_b64"], type(payload.get("guild_id")).__name__, payload.get("action"), img_len, payload.get("mime"),
+        [k for k in payload.keys() if k != "image_b64"], type(payload.get("guild_id")).__name__, payload.get("action"),
+        img_len, payload.get("mime"),
     )
     status, data = _ipc_request("/ipc/profile/avatar", payload, timeout=8.0)
     if status == 200 and isinstance(data, dict):
@@ -4308,7 +4369,8 @@ async def _apply_guild_avatar_async(guild_id: int, avatar_bytes: bytes | None) -
             low = err_msg.lower()
             # Typischer Discord-Text: "you are changing your avatar too fast"
             if "avatar" in low and "too fast" in low:
-                return {"applied": False, "error": "Discord Rate Limit: Avatar-Änderung vorübergehend blockiert. Bitte später erneut anwenden."}
+                return {"applied": False,
+                        "error": "Discord Rate Limit: Avatar-Änderung vorübergehend blockiert. Bitte später erneut anwenden."}
         return {"applied": applied, "error": err_msg}
     # Fehler detailliert auswerten und protokollieren
     code = data.get("code") if isinstance(data, dict) else None
@@ -4326,7 +4388,8 @@ async def _apply_guild_avatar_async(guild_id: int, avatar_bytes: bytes | None) -
     if status == 400:
         # Bei 400 kann es sich um Discord-Formfehler inkl. Rate-Limit handeln
         if isinstance(msg, str) and "too fast" in msg.lower() and "avatar" in (msg.lower()):
-            return {"applied": False, "error": "Discord Rate Limit: Avatar-Änderung vorübergehend blockiert. Bitte später erneut anwenden."}
+            return {"applied": False,
+                    "error": "Discord Rate Limit: Avatar-Änderung vorübergehend blockiert. Bitte später erneut anwenden."}
         detail = msg or code or "invalid request"
         return {"applied": False, "error": f"Bad request: {detail}"}
     if status == 404:
@@ -4361,7 +4424,8 @@ async def _apply_guild_banner_async(guild_id: int, banner_bytes: bytes | None) -
         img_len = 0
     logger.info(
         "IPC banner send: keys=%s guild_id_type=%s action=%s image_b64_len=%s mime=%s",
-        [k for k in payload.keys() if k != "image_b64"], type(payload.get("guild_id")).__name__, payload.get("action"), img_len, payload.get("mime"),
+        [k for k in payload.keys() if k != "image_b64"], type(payload.get("guild_id")).__name__, payload.get("action"),
+        img_len, payload.get("mime"),
     )
     status, data = _ipc_request("/ipc/profile/banner", payload, timeout=8.0)
     if status == 200 and isinstance(data, dict):
@@ -4475,7 +4539,8 @@ def get_personalization_image(guild_id: int, kind: str):
         real_abs = os.path.realpath(abs_path)
         allowed_dir = os.path.realpath(os.path.join(base_dir, "data", "personalization", str(guild_id)))
         if not real_abs.startswith(allowed_dir + os.sep) and real_abs != allowed_dir:
-            logger.warning("Blocked image realpath outside allowed dir: guild=%s path=%s real=%s allowed=%s", guild_id, rel_path, real_abs, allowed_dir)
+            logger.warning("Blocked image realpath outside allowed dir: guild=%s path=%s real=%s allowed=%s", guild_id,
+                           rel_path, real_abs, allowed_dir)
             return jsonify(success=False, error="Invalid image path"), 400
     except Exception:
         return jsonify(success=False, error="Invalid image path"), 400
@@ -4552,7 +4617,8 @@ def put_personalization_name(guild_id: int):
     discord_applied = bool(result.get("applied", False))
     discord_error = result.get("error")
 
-    return jsonify(success=True, applied=discord_applied, error=discord_error, discord_applied=discord_applied, discord_error=discord_error), 200
+    return jsonify(success=True, applied=discord_applied, error=discord_error, discord_applied=discord_applied,
+                   discord_error=discord_error), 200
 
 
 def _require_guild_perm_and_pool(guild_id: int):
@@ -4722,7 +4788,8 @@ def post_personalization_banner(guild_id: int):
         discord_applied = False
         discord_error = "IPC unavailable"
 
-    return jsonify(success=True, banner_path=rel_path, discord_applied=discord_applied, discord_error=discord_error), 200
+    return jsonify(success=True, banner_path=rel_path, discord_applied=discord_applied,
+                   discord_error=discord_error), 200
 
 
 @api_bp.route("/personalization/<int:guild_id>/avatar", methods=["DELETE"])
@@ -4891,7 +4958,8 @@ async def _save_level_config_async(pool, guild_id: int, cfg: dict) -> dict:
             # channel_type
             if "channel_type" in cfg:
                 await cur.execute("DELETE FROM levelchannel WHERE guildID=%s", (guild_id,))
-                await cur.execute("INSERT INTO levelchannel (guildID, type) VALUES (%s, %s)", (guild_id, str(cfg.get("channel_type") or "Last Channel")))
+                await cur.execute("INSERT INTO levelchannel (guildID, type) VALUES (%s, %s)",
+                                  (guild_id, str(cfg.get("channel_type") or "Last Channel")))
             # level_message
             if "level_message" in cfg:
                 await cur.execute("DELETE FROM levelmsg WHERE guildID=%s", (guild_id,))
@@ -4910,13 +4978,15 @@ async def _add_level_role_async(pool, guild_id: int, role_id: int, level_req: in
             )
 
 
-async def _delete_level_role_async(pool, guild_id: int, role_id: int | None = None, level_req: int | None = None) -> int:
+async def _delete_level_role_async(pool, guild_id: int, role_id: int | None = None,
+                                   level_req: int | None = None) -> int:
     if role_id is None and level_req is None:
         return 0
     async with pool.acquire() as conn:
         async with conn.cursor() as cur:
             if role_id is not None and level_req is not None:
-                await cur.execute("DELETE FROM levelroles WHERE guildID=%s AND roleID=%s AND levelreq=%s", (guild_id, role_id, level_req))
+                await cur.execute("DELETE FROM levelroles WHERE guildID=%s AND roleID=%s AND levelreq=%s",
+                                  (guild_id, role_id, level_req))
             elif role_id is not None:
                 await cur.execute("DELETE FROM levelroles WHERE guildID=%s AND roleID=%s", (guild_id, role_id))
             else:
@@ -5143,7 +5213,7 @@ def get_welcome_config(guild_id: int):
     return jsonify(success=True, data=cfg), 200
 
 
-@api_bp.route("/messages/<int:guild_id>/welcome", methods=["PUT", "PATCH"]) 
+@api_bp.route("/messages/<int:guild_id>/welcome", methods=["PUT", "PATCH"])
 @require_service_auth
 def put_welcome_config(guild_id: int):
     if not is_bot_ready():
@@ -5161,7 +5231,8 @@ def put_welcome_config(guild_id: int):
     if mode not in ("banner", "embed"):
         return jsonify(success=False, error="Invalid mode; must be 'banner' or 'embed'"), 400
     try:
-        api_db.run_coro(svc_save_welcome(pool, guild_id, channel_id=channel_id, message=message, mode=mode), timeout=6.0)
+        api_db.run_coro(svc_save_welcome(pool, guild_id, channel_id=channel_id, message=message, mode=mode),
+                        timeout=6.0)
     except ValueError as e:
         return jsonify(success=False, error=str(e)), 400
     except Exception:
@@ -5170,7 +5241,7 @@ def put_welcome_config(guild_id: int):
     return jsonify(success=True), 200
 
 
-@api_bp.route("/messages/<int:guild_id>/welcome", methods=["DELETE"]) 
+@api_bp.route("/messages/<int:guild_id>/welcome", methods=["DELETE"])
 @require_service_auth
 def delete_welcome_config(guild_id: int):
     if not is_bot_ready():
@@ -5186,7 +5257,7 @@ def delete_welcome_config(guild_id: int):
     return jsonify(success=True), 200
 
 
-@api_bp.route("/messages/<int:guild_id>/welcome/test", methods=["POST"]) 
+@api_bp.route("/messages/<int:guild_id>/welcome/test", methods=["POST"])
 @require_service_auth
 def post_welcome_test(guild_id: int):
     if not is_bot_ready():
@@ -5241,7 +5312,7 @@ def post_welcome_test(guild_id: int):
     return jsonify(success=bool(ok), error=err_txt), (200 if ok else 500)
 
 
-@api_bp.route("/messages/<int:guild_id>/leave", methods=["GET"]) 
+@api_bp.route("/messages/<int:guild_id>/leave", methods=["GET"])
 @require_service_auth
 def get_leave_config(guild_id: int):
     if not is_bot_ready():
@@ -5257,7 +5328,7 @@ def get_leave_config(guild_id: int):
     return jsonify(success=True, data=cfg), 200
 
 
-@api_bp.route("/messages/<int:guild_id>/leave", methods=["PUT", "PATCH"]) 
+@api_bp.route("/messages/<int:guild_id>/leave", methods=["PUT", "PATCH"])
 @require_service_auth
 def put_leave_config(guild_id: int):
     if not is_bot_ready():
@@ -5279,7 +5350,7 @@ def put_leave_config(guild_id: int):
     return jsonify(success=True), 200
 
 
-@api_bp.route("/messages/<int:guild_id>/leave", methods=["DELETE"]) 
+@api_bp.route("/messages/<int:guild_id>/leave", methods=["DELETE"])
 @require_service_auth
 def delete_leave_config(guild_id: int):
     if not is_bot_ready():
@@ -5295,7 +5366,7 @@ def delete_leave_config(guild_id: int):
     return jsonify(success=True), 200
 
 
-@api_bp.route("/messages/<int:guild_id>/leave/test", methods=["POST"]) 
+@api_bp.route("/messages/<int:guild_id>/leave/test", methods=["POST"])
 @require_service_auth
 def post_leave_test(guild_id: int):
     if not is_bot_ready():
@@ -5347,7 +5418,7 @@ def post_leave_test(guild_id: int):
 # =============================
 
 
-@api_bp.route("/giveaways/<int:guild_id>/active", methods=["GET"]) 
+@api_bp.route("/giveaways/<int:guild_id>/active", methods=["GET"])
 @require_service_auth
 def list_giveaways_active(guild_id: int):
     if not is_bot_ready():
@@ -5363,7 +5434,7 @@ def list_giveaways_active(guild_id: int):
     return jsonify(data), status_code
 
 
-@api_bp.route("/giveaways/<int:guild_id>/ended", methods=["GET"]) 
+@api_bp.route("/giveaways/<int:guild_id>/ended", methods=["GET"])
 @require_service_auth
 def list_giveaways_ended(guild_id: int):
     if not is_bot_ready():
@@ -5379,7 +5450,7 @@ def list_giveaways_ended(guild_id: int):
     return jsonify(data), status_code
 
 
-@api_bp.route("/giveaways/<int:guild_id>", methods=["POST"]) 
+@api_bp.route("/giveaways/<int:guild_id>", methods=["POST"])
 @require_service_auth
 def create_giveaway(guild_id: int):
     if not is_bot_ready():
@@ -5422,7 +5493,7 @@ def create_giveaway(guild_id: int):
     return jsonify(data), status_code
 
 
-@api_bp.route("/giveaways/<int:guild_id>/<int:message_id>/end", methods=["POST"]) 
+@api_bp.route("/giveaways/<int:guild_id>/<int:message_id>/end", methods=["POST"])
 @require_service_auth
 def end_giveaway(guild_id: int, message_id: int):
     if not is_bot_ready():
@@ -5438,7 +5509,7 @@ def end_giveaway(guild_id: int, message_id: int):
     return jsonify(data), status_code
 
 
-@api_bp.route("/giveaways/<int:guild_id>/<int:message_id>/cancel", methods=["POST"]) 
+@api_bp.route("/giveaways/<int:guild_id>/<int:message_id>/cancel", methods=["POST"])
 @require_service_auth
 def cancel_giveaway(guild_id: int, message_id: int):
     if not is_bot_ready():
@@ -5454,7 +5525,7 @@ def cancel_giveaway(guild_id: int, message_id: int):
     return jsonify(data), status_code
 
 
-@api_bp.route("/giveaways/<int:guild_id>/<int:message_id>/reroll", methods=["POST"]) 
+@api_bp.route("/giveaways/<int:guild_id>/<int:message_id>/reroll", methods=["POST"])
 @require_service_auth
 def reroll_giveaway(guild_id: int, message_id: int):
     if not is_bot_ready():
@@ -5470,7 +5541,7 @@ def reroll_giveaway(guild_id: int, message_id: int):
     return jsonify(data), status_code
 
 
-@api_bp.route("/giveaways/<int:guild_id>/<int:message_id>", methods=["GET"]) 
+@api_bp.route("/giveaways/<int:guild_id>/<int:message_id>", methods=["GET"])
 @require_service_auth
 def get_giveaway_detail(guild_id: int, message_id: int):
     if not is_bot_ready():
@@ -5492,6 +5563,7 @@ def get_giveaway_detail(guild_id: int, message_id: int):
                     await cur.execute("SELECT COUNT(*) FROM giveaway_entrys WHERE messageID=%s", (mid,))
                     cnt = (await cur.fetchone())[0]
                     return row, cnt
+
         row, cnt = api_db.run_coro(_fetch(pool, guild_id, message_id), timeout=6.0)
         if not row:
             return jsonify(success=False, error="Not found"), 404
@@ -5516,7 +5588,7 @@ def get_giveaway_detail(guild_id: int, message_id: int):
 # =============================
 
 
-@api_bp.route("/backups/<int:guild_id>", methods=["GET"]) 
+@api_bp.route("/backups/<int:guild_id>", methods=["GET"])
 @require_service_auth
 def list_backups(guild_id: int):
     if not is_bot_ready():
@@ -5532,7 +5604,7 @@ def list_backups(guild_id: int):
     return jsonify(data), status_code
 
 
-@api_bp.route("/backups/<int:guild_id>/<code>", methods=["GET"]) 
+@api_bp.route("/backups/<int:guild_id>/<code>", methods=["GET"])
 @require_service_auth
 def get_backup_detail(guild_id: int, code: str):
     if not is_bot_ready():
@@ -5606,7 +5678,7 @@ def get_backup_detail(guild_id: int, code: str):
     return jsonify(data), status_code
 
 
-@api_bp.route("/backups/<int:guild_id>", methods=["POST"]) 
+@api_bp.route("/backups/<int:guild_id>", methods=["POST"])
 @require_service_auth
 def post_backup_create(guild_id: int):
     if not is_bot_ready():
@@ -5622,7 +5694,7 @@ def post_backup_create(guild_id: int):
     return jsonify(data), status_code
 
 
-@api_bp.route("/backups/<int:guild_id>/<code>", methods=["DELETE"]) 
+@api_bp.route("/backups/<int:guild_id>/<code>", methods=["DELETE"])
 @require_service_auth
 def delete_backup(guild_id: int, code: str):
     if not is_bot_ready():
@@ -5638,7 +5710,7 @@ def delete_backup(guild_id: int, code: str):
     return jsonify(data), status_code
 
 
-@api_bp.route("/backups/<int:guild_id>/<code>/restore", methods=["POST"]) 
+@api_bp.route("/backups/<int:guild_id>/<code>/restore", methods=["POST"])
 @require_service_auth
 def post_backup_restore(guild_id: int, code: str):
     if not is_bot_ready():
@@ -5658,7 +5730,7 @@ def post_backup_restore(guild_id: int, code: str):
     return jsonify(data), status_code
 
 
-@api_bp.route("/backups/<int:guild_id>/status", methods=["GET"]) 
+@api_bp.route("/backups/<int:guild_id>/status", methods=["GET"])
 @require_service_auth
 def get_backup_status(guild_id: int):
     if not is_bot_ready():
@@ -5675,7 +5747,7 @@ def get_backup_status(guild_id: int):
 
 
 # Neu: Backup-Export (Datei)
-@api_bp.route("/backups/<int:guild_id>/<code>/export", methods=["GET"]) 
+@api_bp.route("/backups/<int:guild_id>/<code>/export", methods=["GET"])
 @require_service_auth
 def get_backup_export(guild_id: int, code: str):
     if not is_bot_ready():
@@ -5719,7 +5791,7 @@ def get_backup_export(guild_id: int, code: str):
 
 
 # Neu: Backup-Import (Datei hochladen)
-@api_bp.route("/backups/<int:guild_id>/import", methods=["POST"]) 
+@api_bp.route("/backups/<int:guild_id>/import", methods=["POST"])
 @require_service_auth
 def post_backup_import(guild_id: int):
     if not is_bot_ready():
@@ -5776,7 +5848,7 @@ def post_backup_import(guild_id: int):
 # =============================
 
 
-@api_bp.route("/notifier/<int:guild_id>/subscriptions", methods=["GET"]) 
+@api_bp.route("/notifier/<int:guild_id>/subscriptions", methods=["GET"])
 @require_service_auth
 def get_notifier_subscriptions(guild_id: int):
     if not is_bot_ready():
@@ -5792,7 +5864,7 @@ def get_notifier_subscriptions(guild_id: int):
     return jsonify(data), status_code
 
 
-@api_bp.route("/notifier/<int:guild_id>/subscriptions", methods=["POST"]) 
+@api_bp.route("/notifier/<int:guild_id>/subscriptions", methods=["POST"])
 @require_service_auth
 def post_notifier_subscribe(guild_id: int):
     if not is_bot_ready():
@@ -5814,14 +5886,72 @@ def post_notifier_subscribe(guild_id: int):
     try:
         status_code, data = _ipc_request(
             "/ipc/notifier/subscribe",
-            {"guild_id": guild_id, "platform": platform, "channel_id": channel_id, "content_id": content_id, "ping_role_id": ping_role_id},
+            {"guild_id": guild_id, "platform": platform, "channel_id": channel_id, "content_id": content_id,
+             "ping_role_id": ping_role_id},
         )
     except Exception:
         logger.exception("IPC notifier subscribe failed for guild %s", guild_id)
         return jsonify(success=False, error="IPC unavailable"), 503
     return jsonify(data), status_code
 
-@api_bp.route("/notifier/<int:guild_id>/subscriptions", methods=["DELETE"]) 
+
+@api_bp.route("/notifier/<int:guild_id>/subscriptions", methods=["PATCH"])
+@require_service_auth
+def patch_notifier_subscription(guild_id: int):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
+    _, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify(success=False, error="Invalid payload"), 400
+
+    try:
+        platform = str(payload.get("platform") or "").strip().lower()
+        old_channel_id = int(payload.get("old_channel_id"))
+        old_content_id = str(payload.get("old_content_id") or "").strip()
+        channel_id = int(payload.get("channel_id"))
+        content_id = str(payload.get("content_id") or "").strip()
+        ping_role_raw = payload.get("ping_role_id")
+        if isinstance(payload.get("old_channel_id"), bool) or isinstance(payload.get("channel_id"), bool):
+            raise ValueError
+        if isinstance(ping_role_raw, bool):
+            raise ValueError
+        ping_role_id = int(ping_role_raw) if ping_role_raw is not None else None
+    except (TypeError, ValueError):
+        return jsonify(success=False, error="Invalid payload"), 400
+
+    if (
+            platform not in {"youtube", "twitch"}
+            or old_channel_id <= 0 or channel_id <= 0
+            or not old_content_id or not content_id
+            or len(old_content_id) > 255 or len(content_id) > 255
+            or (ping_role_id is not None and ping_role_id <= 0)
+    ):
+        return jsonify(success=False, error="Invalid payload"), 400
+
+    try:
+        status_code, data = _ipc_request(
+            "/ipc/notifier/update",
+            {
+                "guild_id": guild_id,
+                "platform": platform,
+                "old_channel_id": old_channel_id,
+                "old_content_id": old_content_id,
+                "channel_id": channel_id,
+                "content_id": content_id,
+                "ping_role_id": ping_role_id,
+            },
+        )
+    except Exception:
+        logger.exception("IPC notifier update failed for guild %s", guild_id)
+        return jsonify(success=False, error="IPC unavailable"), 503
+    return jsonify(data), status_code
+
+
+@api_bp.route("/notifier/<int:guild_id>/subscriptions", methods=["DELETE"])
 @require_service_auth
 def delete_notifier_subscription(guild_id: int):
     if not is_bot_ready():
@@ -5848,6 +5978,7 @@ def delete_notifier_subscription(guild_id: int):
         return jsonify(success=False, error="IPC unavailable"), 503
     return jsonify(data), status_code
 
+
 @api_bp.route(
     "/notifier/<int:guild_id>/subscriptions/enabled",
     methods=["POST"],
@@ -5872,10 +6003,10 @@ def post_notifier_subscription_enable(guild_id: int):
     channel_id_raw = payload.get("channel_id")
 
     if (
-        not isinstance(platform, str)
-        or not isinstance(content_id, str)
-        or not isinstance(enabled, bool)
-        or isinstance(channel_id_raw, bool)
+            not isinstance(platform, str)
+            or not isinstance(content_id, str)
+            or not isinstance(enabled, bool)
+            or isinstance(channel_id_raw, bool)
     ):
         return jsonify(success=False, error="Invalid payload"), 400
 
@@ -5888,10 +6019,10 @@ def post_notifier_subscription_enable(guild_id: int):
     content_id = content_id.strip()
 
     if (
-        channel_id <= 0
-        or platform not in {"youtube", "twitch"}
-        or not content_id
-        or len(content_id) > 255
+            channel_id <= 0
+            or platform not in {"youtube", "twitch"}
+            or not content_id
+            or len(content_id) > 255
     ):
         return jsonify(success=False, error="Invalid payload"), 400
 
@@ -5907,6 +6038,7 @@ def post_notifier_subscription_enable(guild_id: int):
     )
 
     return jsonify(data), status_code
+
 
 @api_bp.route(
     "/notifier/<int:guild_id>/platform/<string:platform>/enabled",
@@ -5948,7 +6080,7 @@ def post_notifier_enable(guild_id: int, platform: str):
     return jsonify(data), status_code
 
 
-@api_bp.route("/notifier/<int:guild_id>/platform/<string:platform>/enabled", methods=["GET"]) 
+@api_bp.route("/notifier/<int:guild_id>/platform/<string:platform>/enabled", methods=["GET"])
 @require_service_auth
 def get_notifier_enabled(guild_id: int, platform: str):
     if not is_bot_ready():
@@ -5970,7 +6102,7 @@ def get_notifier_enabled(guild_id: int, platform: str):
     return jsonify(data), status_code
 
 
-@api_bp.route("/notifier/<int:guild_id>/platform/<string:platform>/resolve", methods=["GET"]) 
+@api_bp.route("/notifier/<int:guild_id>/platform/<string:platform>/resolve", methods=["GET"])
 @require_service_auth
 def get_notifier_resolve(guild_id: int, platform: str):
     if not is_bot_ready():
@@ -6000,7 +6132,7 @@ def get_notifier_resolve(guild_id: int, platform: str):
 # =============================
 
 
-@api_bp.route("/tempvoice/<int:guild_id>", methods=["GET"]) 
+@api_bp.route("/tempvoice/<int:guild_id>", methods=["GET"])
 @require_service_auth
 def get_tempvoice_config(guild_id: int):
     if not is_bot_ready():
@@ -6022,7 +6154,7 @@ def get_tempvoice_config(guild_id: int):
     return jsonify(success=False, error=(data.get("code") if isinstance(data, dict) else "get_failed")), 500
 
 
-@api_bp.route("/tempvoice/<int:guild_id>", methods=["POST"]) 
+@api_bp.route("/tempvoice/<int:guild_id>", methods=["POST"])
 @require_service_auth
 def post_tempvoice_config(guild_id: int):
     if not is_bot_ready():
@@ -6042,7 +6174,8 @@ def post_tempvoice_config(guild_id: int):
     if visibility == "rolle" and role_id is None:
         return jsonify(success=False, error="role_id required for visibility=rolle"), 400
     try:
-        status, data = _ipc_request("/ipc/tempvoice/set", {"guild_id": guild_id, "visibility": visibility, "role_id": role_id}, timeout=12.0)
+        status, data = _ipc_request("/ipc/tempvoice/set",
+                                    {"guild_id": guild_id, "visibility": visibility, "role_id": role_id}, timeout=12.0)
     except Exception:
         logger.exception("IPC tempvoice set failed for guild %s", guild_id)
         return jsonify(success=False, error="IPC unavailable"), 503
@@ -6057,7 +6190,7 @@ def post_tempvoice_config(guild_id: int):
     return jsonify(success=False, error=(data.get("code") if isinstance(data, dict) else "set_failed")), 500
 
 
-@api_bp.route("/tempvoice/<int:guild_id>", methods=["DELETE"]) 
+@api_bp.route("/tempvoice/<int:guild_id>", methods=["DELETE"])
 @require_service_auth
 def delete_tempvoice_config(guild_id: int):
     if not is_bot_ready():
@@ -6084,7 +6217,7 @@ def delete_tempvoice_config(guild_id: int):
 # =============================
 
 
-@api_bp.route("/autoreact/<int:guild_id>", methods=["GET"]) 
+@api_bp.route("/autoreact/<int:guild_id>", methods=["GET"])
 @require_service_auth
 def get_autoreact_rules(guild_id: int):
     if not is_bot_ready():
@@ -6106,7 +6239,7 @@ def get_autoreact_rules(guild_id: int):
     return jsonify(success=False, error=(data.get("code") if isinstance(data, dict) else "list_failed")), 500
 
 
-@api_bp.route("/autoreact/<int:guild_id>", methods=["POST"]) 
+@api_bp.route("/autoreact/<int:guild_id>", methods=["POST"])
 @require_service_auth
 def post_autoreact_rule(guild_id: int):
     if not is_bot_ready():
@@ -6123,7 +6256,8 @@ def post_autoreact_rule(guild_id: int):
     if not emoji:
         return jsonify(success=False, error="emoji required"), 400
     try:
-        status, data = _ipc_request("/ipc/autoreact/set", {"guild_id": guild_id, "channel_id": channel_id, "emoji": emoji})
+        status, data = _ipc_request("/ipc/autoreact/set",
+                                    {"guild_id": guild_id, "channel_id": channel_id, "emoji": emoji})
     except Exception:
         logger.exception("IPC autoreact set failed for guild %s", guild_id)
         return jsonify(success=False, error="IPC unavailable"), 503
@@ -6138,7 +6272,7 @@ def post_autoreact_rule(guild_id: int):
     return jsonify(success=False, error=(data.get("code") if isinstance(data, dict) else "set_failed")), 500
 
 
-@api_bp.route("/autoreact/<int:guild_id>", methods=["DELETE"]) 
+@api_bp.route("/autoreact/<int:guild_id>", methods=["DELETE"])
 @require_service_auth
 def delete_autoreact_rule(guild_id: int):
     if not is_bot_ready():
@@ -6170,7 +6304,7 @@ def delete_autoreact_rule(guild_id: int):
 # =============================
 
 
-@api_bp.route("/goals/<int:guild_id>", methods=["GET"]) 
+@api_bp.route("/goals/<int:guild_id>", methods=["GET"])
 @require_service_auth
 def list_goals(guild_id: int):
     if not is_bot_ready():
@@ -6193,7 +6327,7 @@ def list_goals(guild_id: int):
     return jsonify(success=False, error=(data.get("code") if isinstance(data, dict) else "list_failed")), 500
 
 
-@api_bp.route("/goals/<int:guild_id>/status", methods=["GET"]) 
+@api_bp.route("/goals/<int:guild_id>/status", methods=["GET"])
 @require_service_auth
 def get_goals_status(guild_id: int):
     if not is_bot_ready():
@@ -6215,7 +6349,7 @@ def get_goals_status(guild_id: int):
     return jsonify(success=False, error=(data.get("code") if isinstance(data, dict) else "status_failed")), 500
 
 
-@api_bp.route("/goals/<int:guild_id>", methods=["POST"]) 
+@api_bp.route("/goals/<int:guild_id>", methods=["POST"])
 @require_service_auth
 def create_goal(guild_id: int):
     if not is_bot_ready():
@@ -6262,7 +6396,7 @@ def create_goal(guild_id: int):
     return jsonify(success=False, error=(data.get("code") if isinstance(data, dict) else "create_failed")), 500
 
 
-@api_bp.route("/goals/<int:guild_id>/<int:goal_id>", methods=["DELETE"]) 
+@api_bp.route("/goals/<int:guild_id>/<int:goal_id>", methods=["DELETE"])
 @require_service_auth
 def delete_goal(guild_id: int, goal_id: int):
     if not is_bot_ready():
@@ -6284,7 +6418,7 @@ def delete_goal(guild_id: int, goal_id: int):
     return jsonify(success=False, error=(data.get("code") if isinstance(data, dict) else "delete_failed")), 500
 
 
-@api_bp.route("/goals/<int:guild_id>/<int:goal_id>/active", methods=["POST"]) 
+@api_bp.route("/goals/<int:guild_id>/<int:goal_id>/active", methods=["POST"])
 @require_service_auth
 def post_goal_active(guild_id: int, goal_id: int):
     if not is_bot_ready():
@@ -6313,7 +6447,7 @@ def post_goal_active(guild_id: int, goal_id: int):
 # =============================
 
 
-@api_bp.route("/counting/<int:guild_id>", methods=["GET"]) 
+@api_bp.route("/counting/<int:guild_id>", methods=["GET"])
 @require_service_auth
 def get_counting(guild_id: int):
     if not is_bot_ready():
@@ -6335,7 +6469,7 @@ def get_counting(guild_id: int):
     return jsonify(success=False, error=(data.get("code") if isinstance(data, dict) else "get_failed")), 500
 
 
-@api_bp.route("/counting/<int:guild_id>", methods=["POST"]) 
+@api_bp.route("/counting/<int:guild_id>", methods=["POST"])
 @require_service_auth
 def post_counting(guild_id: int):
     if not is_bot_ready():
@@ -6362,7 +6496,7 @@ def post_counting(guild_id: int):
     return jsonify(success=False, error=(data.get("code") if isinstance(data, dict) else "set_failed")), 500
 
 
-@api_bp.route("/counting/<int:guild_id>", methods=["DELETE"]) 
+@api_bp.route("/counting/<int:guild_id>", methods=["DELETE"])
 @require_service_auth
 def delete_counting(guild_id: int):
     if not is_bot_ready():
@@ -6389,7 +6523,7 @@ def delete_counting(guild_id: int):
 # =============================
 
 
-@api_bp.route("/tags/<int:guild_id>", methods=["GET"]) 
+@api_bp.route("/tags/<int:guild_id>", methods=["GET"])
 @require_service_auth
 def list_tags(guild_id: int):
     if not is_bot_ready():
@@ -6411,7 +6545,7 @@ def list_tags(guild_id: int):
     return jsonify(success=False, error=(data.get("code") if isinstance(data, dict) else "list_failed")), 500
 
 
-@api_bp.route("/tags/<int:guild_id>/<string:name>", methods=["GET"]) 
+@api_bp.route("/tags/<int:guild_id>/<string:name>", methods=["GET"])
 @require_service_auth
 def get_tag(guild_id: int, name: str):
     if not is_bot_ready():
@@ -6433,7 +6567,7 @@ def get_tag(guild_id: int, name: str):
     return jsonify(success=False, error=(data.get("code") if isinstance(data, dict) else "get_failed")), 500
 
 
-@api_bp.route("/tags/<int:guild_id>", methods=["POST"]) 
+@api_bp.route("/tags/<int:guild_id>", methods=["POST"])
 @require_service_auth
 def post_tag(guild_id: int):
     if not is_bot_ready():
@@ -6461,7 +6595,7 @@ def post_tag(guild_id: int):
     return jsonify(success=False, error=(data.get("code") if isinstance(data, dict) else "set_failed")), 500
 
 
-@api_bp.route("/tags/<int:guild_id>", methods=["DELETE"]) 
+@api_bp.route("/tags/<int:guild_id>", methods=["DELETE"])
 @require_service_auth
 def delete_tag(guild_id: int):
     if not is_bot_ready():
@@ -6492,7 +6626,7 @@ def delete_tag(guild_id: int):
 # =============================
 
 
-@api_bp.route("/birthday/<int:guild_id>", methods=["GET"]) 
+@api_bp.route("/birthday/<int:guild_id>", methods=["GET"])
 @require_service_auth
 def get_birthday(guild_id: int):
     if not is_bot_ready():
@@ -6512,7 +6646,7 @@ def get_birthday(guild_id: int):
     return jsonify(success=False, error=(data.get("code") if isinstance(data, dict) else "get_failed")), 500
 
 
-@api_bp.route("/birthday/<int:guild_id>", methods=["PUT"]) 
+@api_bp.route("/birthday/<int:guild_id>", methods=["PUT"])
 @require_service_auth
 def put_birthday(guild_id: int):
     if not is_bot_ready():
@@ -6550,7 +6684,7 @@ def put_birthday(guild_id: int):
     return jsonify(success=False, error=(data.get("code") if isinstance(data, dict) else "set_failed")), 500
 
 
-@api_bp.route("/birthday/<int:guild_id>/enabled", methods=["POST"]) 
+@api_bp.route("/birthday/<int:guild_id>/enabled", methods=["POST"])
 @require_service_auth
 def post_birthday_enabled(guild_id: int):
     if not is_bot_ready():

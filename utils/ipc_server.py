@@ -502,6 +502,7 @@ class BotIPC:
             web.post("/ipc/backups/import", self._handle_backup_import2),
             # Notifier (YouTube/Twitch)
             web.post("/ipc/notifier/subscribe", self._handle_notifier_subscribe),
+            web.post("/ipc/notifier/update", self._handle_notifier_update),
             web.post("/ipc/notifier/unsubscribe", self._handle_notifier_unsubscribe),
             web.post("/ipc/notifier/subscription_enable", self._handle_notifier_subscription_enable),
             web.post("/ipc/notifier/list", self._handle_notifier_list),
@@ -1270,6 +1271,112 @@ class BotIPC:
                 {"success": False, "code": "subscribe_failed"},
                 status=500,
             )
+
+
+    async def _handle_notifier_update(self, request: web.Request) -> web.Response:
+        """Bearbeitet ein bestehendes YouTube-/Twitch-Abo atomar über das Notifier-Cog."""
+        if not self._auth(request):
+            return web.json_response({"success": False, "code": "unauthorized"}, status=401)
+
+        data = await self._json(request)
+        if not isinstance(data, dict):
+            return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+
+        try:
+            guild_id = data.get("guild_id")
+            old_channel_id = data.get("old_channel_id")
+            new_channel_id = data.get("channel_id")
+            ping_role_id = data.get("ping_role_id")
+            if any(isinstance(v, bool) for v in (guild_id, old_channel_id, new_channel_id)):
+                raise ValueError
+            guild_id = int(guild_id)
+            old_channel_id = int(old_channel_id)
+            new_channel_id = int(new_channel_id)
+            if ping_role_id is not None:
+                if isinstance(ping_role_id, bool):
+                    raise ValueError
+                ping_role_id = int(ping_role_id)
+
+            platform = data.get("platform")
+            old_content_id = data.get("old_content_id")
+            new_content_id = data.get("content_id")
+            if not isinstance(platform, str) or not isinstance(old_content_id, str) or not isinstance(new_content_id, str):
+                raise ValueError
+            platform = platform.strip().lower()
+            old_content_id = old_content_id.strip()
+            new_content_id = new_content_id.strip()
+
+            if (
+                guild_id <= 0 or old_channel_id <= 0 or new_channel_id <= 0
+                or (ping_role_id is not None and ping_role_id <= 0)
+                or platform not in {"youtube", "twitch"}
+                or not old_content_id or not new_content_id
+                or len(old_content_id) > 255 or len(new_content_id) > 255
+            ):
+                raise ValueError
+        except (TypeError, ValueError):
+            return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
+
+        guild = self.bot.get_guild(guild_id)
+        if guild is None:
+            return web.json_response({"success": False, "code": "guild_not_found"}, status=404)
+
+        try:
+            target_channel = guild.get_channel(new_channel_id)
+            if target_channel is None:
+                target_channel = await guild.fetch_channel(new_channel_id)
+        except Exception:
+            target_channel = None
+        if target_channel is None or getattr(target_channel, "guild", None) is None or target_channel.guild.id != guild_id:
+            return web.json_response({"success": False, "code": "invalid_channel"}, status=400)
+
+        if ping_role_id is not None:
+            role = guild.get_role(ping_role_id)
+            if role is None or role.is_default():
+                return web.json_response({"success": False, "code": "invalid_role"}, status=400)
+
+        cog = self.bot.get_cog("Notifier")
+        if cog is None:
+            return web.json_response({"success": False, "code": "cog_unavailable"}, status=503)
+
+        if platform == "youtube":
+            try:
+                resolved_id = await cog._resolve_youtube_channel_id(new_content_id)
+            except Exception:
+                logger.exception("[Notifier] YouTube update resolution failed")
+                return web.json_response({"success": False, "code": "youtube_resolution_failed"}, status=502)
+            if not resolved_id:
+                return web.json_response({"success": False, "code": "youtube_channel_not_found"}, status=400)
+            new_content_id = resolved_id
+        else:
+            old_content_id = old_content_id.lower()
+            new_content_id = new_content_id.lower()
+
+        try:
+            updated = await cog.update_subscription(
+                guild_id,
+                platform,
+                old_channel_id,
+                old_content_id,
+                new_channel_id,
+                new_content_id,
+                ping_role_id,
+            )
+            if not updated:
+                return web.json_response({"success": False, "code": "subscription_not_found"}, status=404)
+            return web.json_response({
+                "success": True,
+                "platform": platform,
+                "channel_id": str(new_channel_id),
+                "content_id": new_content_id,
+                "ping_role_id": str(ping_role_id) if ping_role_id is not None else None,
+            }, status=200)
+        except Exception as exc:
+            # Ein Zielschlüssel kann bereits durch ein anderes Abo belegt sein.
+            if "duplicate" in str(exc).lower() or "1062" in str(exc):
+                return web.json_response({"success": False, "code": "subscription_already_exists"}, status=409)
+            logger.exception("[Notifier] Subscription update failed")
+            return web.json_response({"success": False, "code": "subscription_update_failed"}, status=500)
 
     async def _handle_notifier_unsubscribe(self, request: web.Request) -> web.Response:
         if not self._auth(request):
@@ -2421,7 +2528,7 @@ class BotIPC:
             target_ids = data.get("user_ids")
             if guild_id_raw is None or not isinstance(target_ids, list):
                 return web.json_response({"success": False, "code": "invalid_payload"}, status=400)
-            
+
             guild_id = int(guild_id_raw)
             g = self.bot.get_guild(guild_id)
             if g is None:
@@ -2804,3 +2911,4 @@ class BotIPC:
         except Exception:
             logger.exception("IPC banner edit failed")
             return web.json_response({"success": True, "applied": False, "error": "Unknown error"}, status=200)
+
