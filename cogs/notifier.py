@@ -240,15 +240,56 @@ class Notifier(commands.Cog):
         return True if row is None else bool(row[0])
 
     async def set_subscription_enabled(
-        self, guild_id: int, platform: str, channel_id: int, content_id: str, enabled: bool
-    ):
+            self,
+            guild_id: int,
+            platform: str,
+            channel_id: int,
+            content_id: str,
+            enabled: bool,
+    ) -> bool:
+        if not isinstance(enabled, bool):
+            raise ValueError("enabled must be a boolean")
+
         async with self.pool.acquire() as conn, conn.cursor() as cur:
             await cur.execute(
-                """UPDATE subscriptions SET enabled=%s
-                   WHERE guild_id=%s AND platform=%s AND discord_channel_id=%s AND content_id=%s""",
-                (1 if enabled else 0, str(guild_id), platform, str(channel_id), content_id),
+                """
+                UPDATE subscriptions
+                SET enabled = %s
+                WHERE guild_id = %s
+                  AND platform = %s
+                  AND discord_channel_id = %s
+                  AND content_id = %s
+                """,
+                (
+                    1 if enabled else 0,
+                    str(guild_id),
+                    platform,
+                    str(channel_id),
+                    content_id,
+                ),
             )
-            return cur.rowcount
+
+            # Existenz separat prüfen:
+            # MySQL rowcount kann bei unverändertem Wert 0 zurückgeben.
+            await cur.execute(
+                """
+                SELECT 1
+                FROM subscriptions
+                WHERE guild_id = %s
+                  AND platform = %s
+                  AND discord_channel_id = %s
+                  AND content_id = %s
+                LIMIT 1
+                """,
+                (
+                    str(guild_id),
+                    platform,
+                    str(channel_id),
+                    content_id,
+                ),
+            )
+
+            return await cur.fetchone() is not None
 
     async def get_subscriptions(self, guild_id: int, platform: Optional[str] = None):
         async with self.pool.acquire() as conn, conn.cursor() as cur:

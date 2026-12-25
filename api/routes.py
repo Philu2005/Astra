@@ -5821,7 +5821,6 @@ def post_notifier_subscribe(guild_id: int):
         return jsonify(success=False, error="IPC unavailable"), 503
     return jsonify(data), status_code
 
-
 @api_bp.route("/notifier/<int:guild_id>/subscriptions", methods=["DELETE"]) 
 @require_service_auth
 def delete_notifier_subscription(guild_id: int):
@@ -5849,28 +5848,103 @@ def delete_notifier_subscription(guild_id: int):
         return jsonify(success=False, error="IPC unavailable"), 503
     return jsonify(data), status_code
 
+@api_bp.route(
+    "/notifier/<int:guild_id>/subscriptions/enabled",
+    methods=["POST"],
+)
+@require_service_auth
+def post_notifier_subscription_enable(guild_id: int):
+    if not is_bot_ready():
+        return jsonify(success=False, error="Service not ready"), 503
 
-@api_bp.route("/notifier/<int:guild_id>/platform/<string:platform>/enabled", methods=["POST"]) 
+    _, pool, err = _require_guild_perm_and_pool(guild_id)
+    if err:
+        return err
+
+    payload = request.get_json(silent=True)
+
+    if not isinstance(payload, dict):
+        return jsonify(success=False, error="Invalid payload"), 400
+
+    platform = payload.get("platform")
+    content_id = payload.get("content_id")
+    enabled = payload.get("enabled")
+    channel_id_raw = payload.get("channel_id")
+
+    if (
+        not isinstance(platform, str)
+        or not isinstance(content_id, str)
+        or not isinstance(enabled, bool)
+        or isinstance(channel_id_raw, bool)
+    ):
+        return jsonify(success=False, error="Invalid payload"), 400
+
+    try:
+        channel_id = int(channel_id_raw)
+    except (TypeError, ValueError):
+        return jsonify(success=False, error="Invalid channel_id"), 400
+
+    platform = platform.strip().lower()
+    content_id = content_id.strip()
+
+    if (
+        channel_id <= 0
+        or platform not in {"youtube", "twitch"}
+        or not content_id
+        or len(content_id) > 255
+    ):
+        return jsonify(success=False, error="Invalid payload"), 400
+
+    status_code, data = _ipc_request(
+        "/ipc/notifier/subscription_enable",
+        {
+            "guild_id": guild_id,
+            "platform": platform,
+            "channel_id": channel_id,
+            "content_id": content_id,
+            "enabled": enabled,
+        },
+    )
+
+    return jsonify(data), status_code
+
+@api_bp.route(
+    "/notifier/<int:guild_id>/platform/<string:platform>/enabled",
+    methods=["POST"],
+)
 @require_service_auth
 def post_notifier_enable(guild_id: int, platform: str):
     if not is_bot_ready():
         return jsonify(success=False, error="Service not ready"), 503
+
     _, pool, err = _require_guild_perm_and_pool(guild_id)
     if err:
         return err
-    payload = request.get_json(silent=True) or {}
-    enabled = bool(payload.get("enabled", True))
-    platform = platform.lower()
+
+    payload = request.get_json(silent=True)
+
+    if not isinstance(payload, dict):
+        return jsonify(success=False, error="Invalid payload"), 400
+
+    enabled = payload.get("enabled")
+
+    if not isinstance(enabled, bool):
+        return jsonify(success=False, error="enabled must be boolean"), 400
+
+    platform = platform.strip().lower()
+
     if platform not in {"youtube", "twitch"}:
         return jsonify(success=False, error="Invalid platform"), 400
-    try:
-        status_code, data = _ipc_request(
-            "/ipc/notifier/enable",
-            {"guild_id": guild_id, "platform": platform, "enabled": enabled},
-        )
-    except Exception:
-        logger.exception("IPC notifier enable failed for guild %s", guild_id)
-        return jsonify(success=False, error="IPC unavailable"), 503
+
+    status_code, data = _ipc_request(
+        "/ipc/notifier/enable",
+        {
+            "guild_id": guild_id,
+            "platform": platform,
+            "enabled": enabled,
+        },
+    )
+
     return jsonify(data), status_code
 
 
